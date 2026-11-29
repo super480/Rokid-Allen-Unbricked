@@ -80,8 +80,8 @@ let id = 1; const pend = new Map();
       hasSave: !!r.querySelector('button') && r.querySelector('button').textContent === '保存'
     }))
   }))()`);
-  check("打开总开关后 7 个助手各一行", !rows.cardHidden && rows.rows.length === 7, rows);
-  const wanted = { "大肥鱼": "da4fei2yu2", "巴蒂": "ba1di4", "GPT": "ji4pi4ti4", "小赫": "xiao3he4", "猫娘": "mao1niang2", "小家": "xiao3jia1", "克劳德": "ke4lao2de3" };
+  check("打开总开关后 8 个助手各一行", !rows.cardHidden && rows.rows.length === 8, rows);
+  const wanted = { "大肥鱼": "da4fei2yu2", "巴蒂": "ba1di4", "GPT": "ji4pi4ti4", "小赫": "xiao3he4", "猫娘": "mao1niang2", "小家": "xiao3jia1", "克劳德": "ke4lao2de3", "哈基米": "ha1ji2mi3" };
   for (const [name, value] of Object.entries(wanted)) {
     const row = rows.rows.find(r => r.name === name);
     check(name + " 默认唤醒词 " + value, !!row && row.value === value && row.checked && row.hasSave, row);
@@ -123,8 +123,9 @@ let id = 1; const pend = new Map();
     hint: document.getElementById('wakealiascard').textContent
   }))()`);
   check("唤醒词页有全助手别名卡片与统一保存按钮",
-    aliasUI.card && aliasUI.hasSave && aliasUI.rows.length === 7 &&
+    aliasUI.card && aliasUI.hasSave && aliasUI.rows.length === 8 &&
     aliasUI.rows.includes('xiaojia') && aliasUI.rows.includes('claude') &&
+    aliasUI.rows.includes('gemini') &&
     aliasUI.hint.includes('不需要重启') && aliasUI.hint.includes('activ fake'), aliasUI);
 
   // 克劳德 must appear in the local-CLI auto-detection card with the
@@ -212,7 +213,9 @@ let id = 1; const pend = new Map();
     tabs: [...document.querySelectorAll('#settingstabs .nav-item')].map(b => b.dataset.tab)
   }))()`);
   check("猫娘分类出现在设置导航里", neko.hasTab && neko.on && neko.title.includes("主动说话"), neko);
-  check("WorkBuddy 授权排在第二位", neko.tabs[1] === "auth", neko.tabs);
+  check("WorkBuddy 授权紧跟 Gemini 之后、在音乐之前",
+    neko.tabs.indexOf("auth") === neko.tabs.indexOf("gemini") + 1 &&
+    neko.tabs.indexOf("auth") < neko.tabs.indexOf("music"), neko.tabs);
   check("默认开启 / 10 分钟 / 静默 00:00-11:00",
     neko.enabled === true && neko.interval === "10" && neko.quietStart === "00:00" && neko.quietEnd === "11:00", neko);
   check("有「保存」与「立即说一句」且不显示统一保存",
@@ -299,10 +302,10 @@ let id = 1; const pend = new Map();
     noLibraryList: !document.getElementById('musiclibrary'),
     saveHidden: document.getElementById('settingssave').style.display === 'none'
   }))()`);
-  check("音乐分类出现在设置导航里且不影响授权排第二",
+  check("音乐分类出现在设置导航里且紧跟猫娘之后",
     music.hasTab && music.on && music.title.includes("音乐") &&
-    music.tabs[1] === "auth" && music.tabs.indexOf("music") ===
-      music.tabs.indexOf("neko") + 1, music);
+    music.tabs.indexOf("auth") < music.tabs.indexOf("music") &&
+    music.tabs.indexOf("music") === music.tabs.indexOf("neko") + 1, music);
   check("试音 / 停止 / 搜索三个入口齐备",
     music.hasTest && music.hasStop && music.hasSearch, music);
   check("只管多个文件夹路径，不列曲目",
