@@ -57,7 +57,7 @@ let id = 1; const pend = new Map();
       scroll:document.querySelector('.settings-content').scrollHeight > document.querySelector('.settings-content').clientHeight,
       rows:tiles.map(t=>Math.round(t.getBoundingClientRect().top))};
   })()`);
-  check("应用商店三列小卡片、截图及双按钮", catalog.title==='应用商店' && catalog.count===6
+  check("应用商店三列小卡片、截图及双按钮", catalog.title==='应用商店' && catalog.count===7
     && catalog.cols===3 && catalog.ready && catalog.rows[0]===catalog.rows[2] && catalog.rows[3]>catalog.rows[0], catalog);
   check("应用目录可以纵向滚动",catalog.scroll,catalog);
   await ev(`document.querySelector('[data-store-settings="network_speed"]').click()`);
@@ -86,6 +86,19 @@ let id = 1; const pend = new Map();
   check("天气设置入口可用",await ev(`!document.querySelector('[data-app-settings="weather"]').hidden`));
   await ev(`document.getElementById('appstore-back').click();document.querySelector('[data-store-settings="clock"]').click()`);
   check("时钟设置入口可用",await ev(`!document.querySelector('[data-app-settings="clock"]').hidden`));
+
+  await ev(`document.getElementById('appstore-back').click();
+    document.querySelector('[data-store-toggle="crystal_ball"]').click()`);
+  await sleep(400);
+  await ev(`document.querySelector('[data-store-settings="crystal_ball"]').click()`);
+  await sleep(400);
+  await ev(`document.querySelector('#crystal-scenes button').click()`);
+  await sleep(400);
+  check("赛博水晶球可选择粒子圣诞树",
+    await ev(`apiGet('/api/crystal-ball').then(value=>value.active_scene==='crystal_tree')`));
+  await ev(`document.querySelector('#crystal-scenes button:last-child').click()`);
+  await sleep(400);
+  check("赛博水晶球可恢复表盘", await ev(`apiGet('/api/crystal-ball').then(value=>value.active_scene==='')`));
 
   await ev(`document.getElementById('appstore-back').click();
     document.querySelector('[data-store-settings="bambu_print"]').click()`);

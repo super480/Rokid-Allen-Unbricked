@@ -1,6 +1,11 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.rokid.bridge" android:versionCode="302" android:versionName="0.3.2">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.rokid.bridge" android:versionCode="400" android:versionName="0.4.0">
   <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="19" />
+  <permission android:name="cn.rokid.bridge.permission.SCENE_GESTURE"
+      android:protectionLevel="signature" />
+  <uses-permission android:name="cn.rokid.bridge.permission.SCENE_GESTURE" />
   <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-feature android:name="android.hardware.camera" android:required="false" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
   <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
   <uses-permission android:name="android.permission.READ_LOGS" />

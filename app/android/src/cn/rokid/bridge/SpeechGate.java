@@ -117,6 +117,10 @@ final class SpeechGate {
         if(raw==null)return "";
         return raw.replaceFirst("^(若琪|若弃|洛奇|罗琪)","").replaceAll("[\\s，。！？,.!?：:、]","").toLowerCase();
     }
+    static boolean stopsGesture(String raw) {
+        String text = normalise(raw);
+        return "别看了".equals(text) || "停止看我".equals(text);
+    }
     synchronized void selected(boolean value,long now){
         hostUntil=now+3000;
         // A poll started before final ASR may return the old mode. Wait briefly for its acknowledgement.
@@ -137,7 +141,8 @@ final class SpeechGate {
         if(text.isEmpty()||text.equals("null"))return;
         // Any music turn silences the factory's canned notice for a few
         // seconds, even when this turn was not taken by the host.
-        if(musicTurn(text))suppress(now,SUPPRESS_MILLIS);
+        if(musicTurn(text) || "看我".equals(text) || stopsGesture(text))
+            suppress(now,SUPPRESS_MILLIS);
         // Our own MediaPlayer is running: a control word belongs to the
         // host, whichever direct mode is on. Take the turn before the
         // factory starts talking about a player that plays nothing.

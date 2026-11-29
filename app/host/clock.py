@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 
 import re
+import shlex
 import subprocess
 from app_store import is_installed
 from pathlib import Path
@@ -33,6 +34,13 @@ CONFIG_PATH = "/sdcard/RokidClock/config.json"
 #: console card join these after the shared match_key normalisation.
 BUILTIN_FACES = ("grid", "digital", "orbit", "weekday", "minimal", "lagoon", "milk", "forest", "roman",
                  "factory_sunset", "factory_fantasy", "factory_bluesky", "factory_jellyfish")
+
+CRYSTAL_SCENES = {
+    "crystal_tree": "粒子圣诞树",
+    "first_snow": "路灯下的初雪",
+    "crystal_clock": "粒子时钟",
+    "blender_first_snow": "初雪 · Blender 原景",
+}
 
 BUILTIN_KEYWORDS = ("换个表盘", "下一个表盘", "切换表盘", "换个时钟样式",
                     "换个时钟")
@@ -88,7 +96,7 @@ class ClockService:
         if not serial:
             print("clock: no device serial in config", flush=True)
             return False
-        shell = "am broadcast -a %s --es face %s" % (ACTION_SET_FACE, face)
+        shell = "am broadcast -a %s --es face %s" % (ACTION_SET_FACE, shlex.quote(face))
         try:
             result = subprocess.run(
                 [str(_adb_path(config)), "-s", serial, "shell", shell],
@@ -158,6 +166,60 @@ class ClockService:
         self._persist()
         self._broadcast(wanted)
         return self.status()
+
+    @property
+    def gesture_continuous(self):
+        return self.settings.get("gesture_continuous", True)
+
+    def set_gesture_continuous(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError("持续识别必须为布尔值")
+        previous = dict(self.settings)
+        self.settings["gesture_continuous"] = enabled
+        try:
+            self.engine._save_config(strict=True)
+        except Exception:
+            self.settings.clear()
+            self.settings.update(previous)
+            raise
+        return self.crystal_status()
+
+    def crystal_status(self) -> dict:
+        current = self._read_device_face()
+        return {"active_scene": current if current in CRYSTAL_SCENES else "",
+                "gesture_continuous": self.gesture_continuous,
+                "scenes": [{"id": key, "name": name} for key, name in CRYSTAL_SCENES.items()]}
+
+    def set_crystal_scene(self, scene) -> dict:
+        if not isinstance(scene, str) or (scene and scene not in CRYSTAL_SCENES):
+            raise ValueError("未知待机画面")
+        if scene and not is_installed(self.engine, "crystal_ball"):
+            raise ValueError("请先在应用商店添加赛博水晶球")
+        current = self._read_device_face()
+        if not scene and current not in CRYSTAL_SCENES:
+            return self.crystal_status()
+        if not is_installed(self.engine, "clock"):
+            raise ValueError("请先在应用商店启用待机时钟，赛博水晶球共用它的待机入口")
+        previous = dict(self.settings)
+        if scene and current not in CRYSTAL_SCENES:
+            self.settings["crystal_previous_face"] = current
+        wanted = scene or self.settings.get("crystal_previous_face") or "grid"
+        if self.engine.config.get("device") and (
+            not self._broadcast(wanted) or self._read_device_face() != wanted
+        ):
+            self.settings.clear()
+            self.settings.update(previous)
+            raise RuntimeError("若琪未确认切换，请检查连接及待机 APK")
+        self.settings["face"] = wanted
+        try:
+            self.engine._save_config(strict=True)
+        except Exception:
+            self.settings.clear()
+            self.settings.update(previous)
+            if self.engine.config.get("device"):
+                self._broadcast(current)
+            raise
+        return self.crystal_status()
 
     def set_voice_phrases(self, phrases) -> dict:
         """Save the card's custom spoken phrases; empty clears them.

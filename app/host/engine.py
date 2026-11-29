@@ -159,6 +159,7 @@ class Engine:
         self.state_file = state_file
         self.lock = threading.RLock()
         self.commands = collections.deque(maxlen=200)
+        self.gesture_active_until = 0.
         self.jobs = queue.Queue()
         self.transcript = collections.deque(maxlen=MEMORY_WINDOW)
         # The number the last transcript entry got. The console asks for
@@ -1910,9 +1911,23 @@ class Engine:
 
     # -- the main entry point -------------------------------------------------
 
+    def sync_gesture_active(self, active):
+        with self.lock:
+            self.gesture_active_until = time.monotonic() + 3 if active else 0.
+
+    def gesture_active(self):
+        with self.lock:
+            return time.monotonic() < self.gesture_active_until
+
     def handle_event(self, event):
         """Process one event from the device. Returns the HTTP response body."""
         kind = event.get("type", "asr_final")
+        if kind == "gesture_camera_state":
+            self.sync_gesture_active(event.get("active") is True)
+            return {"accepted": True}
+        if kind in ("wake", "wake_word") and self.gesture_active():
+            return {"accepted": True, "intent": "gesture_voice_paused"}
+
 
         if kind in ("playback_done", "playback_stopped", "playback_error", "tts_error"):
             # Device acknowledgements are not user messages.
@@ -2050,6 +2065,10 @@ class Engine:
             return {"accepted": True, "intent": "factory_notice",
                     "duplicate": True}
 
+        gesture_stop = intent.normalize(intent.strip_wake_word(text)) in ("别看了", "停止看我")
+        if not typed and self.gesture_active() and not gesture_stop:
+            return {"accepted": True, "intent": "gesture_voice_paused"}
+
         # A custom wake word is spoken at the front of the recognised
         # sentence: "大肥鱼今天天气怎么样" both wakes the speaker and picks
         # that assistant. Take the word off before intent parsing, so the
@@ -2079,6 +2098,11 @@ class Engine:
                 if normalized and normalized == previous and now - when < DEDUP_WINDOW:
                     return {"accepted": True, "intent": "duplicate", "duplicate": True}
                 self.last_utterance = (normalized, now)
+
+        if not typed and (normalized == "看我" or gesture_stop):
+            action = "stop" if gesture_stop else "start"
+            self.emit("gesture_camera", action=action, continuous=self.clock.gesture_continuous)
+            return {"accepted": True, "intent": "gesture_camera", "action": action}
 
         # Playback controls belong to the speaker's own MediaPlayer, not
         # to an assistant. They must be taken before parse_intent: "停止"

@@ -33,5 +33,8 @@
             </intent-filter>
         </receiver>
 
+        <receiver android:name="cn.rokid.clock.CrystalInteractionReceiver"
+            android:exported="true" android:permission="cn.rokid.bridge.permission.SCENE_GESTURE" />
+
     </application>
 </manifest>

@@ -27,6 +27,11 @@ public final class FaceRegistry {
 
     private static final List<ClockFace> BUILTINS = new ArrayList<ClockFace>();
     private static final List<ClockFace> ALL = new ArrayList<ClockFace>();
+    private static final CrystalTreeFace CRYSTAL_TREE = new CrystalTreeFace(false);
+    private static final CrystalTreeFace CRYSTAL_CLOCK = new CrystalTreeFace(true);
+    private static final FirstSnowFace FIRST_SNOW = new FirstSnowFace();
+    private static final SnowMotion BLENDER_MOTION = new SnowMotion(1f / 28, false, "Open_Palm", .09f);
+    private static BlenderSnowFace blenderSnow;
     private static Typeface typeface;
     private static Context appContext;
 
@@ -36,6 +41,7 @@ public final class FaceRegistry {
     public static synchronized void init(Context context) {
         if (typeface == null) {
             appContext=context.getApplicationContext();
+            blenderSnow = new BlenderSnowFace(appContext, BLENDER_MOTION);
             typeface = Typeface.create("sans-serif", Typeface.BOLD);
             BUILTINS.add(new GridFace("grid", typeface));
             BUILTINS.add(new DigitalFace("digital", typeface));
@@ -84,7 +90,52 @@ public final class FaceRegistry {
         return out;
     }
 
+    public static boolean isScene(String name) {
+        return supportsGestures(name);
+    }
+
+    static boolean supportsGestures(String name) {
+        return crystalFace(name) != null || FirstSnowFace.NAME.equals(name)
+                || BlenderSnowFace.NAME.equals(name);
+    }
+
+    private static CrystalTreeFace crystalFace(String name) {
+        if (CrystalTreeFace.CLOCK_NAME.equals(name)) return CRYSTAL_CLOCK;
+        if (CrystalTreeFace.NAME.equals(name)) return CRYSTAL_TREE;
+        return null;
+    }
+
+    static void handleGesture(String name, String gesture, float palmX, float palmY) {
+        if (FirstSnowFace.NAME.equals(name)) {
+            FIRST_SNOW.motion.gesture(gesture, palmX);
+            return;
+        }
+        if (BlenderSnowFace.NAME.equals(name)) {
+            BLENDER_MOTION.gesture(gesture, palmX);
+            return;
+        }
+        CrystalTreeFace face = crystalFace(name);
+        if (face == null) return;
+        if ("Open_Palm".equals(gesture)) face.setSpread(true);
+        if ("Closed_Fist".equals(gesture)) face.setSpread(false);
+        if ("Pointing_Up".equals(gesture)) face.showNumber(1);
+        if ("Victory".equals(gesture)) face.showNumber(2);
+        if ("start".equals(gesture) || "stop".equals(gesture) || "no_hand".equals(gesture)) {
+            face.releaseHand();
+        } else {
+            face.moveHand(palmX, palmY);
+        }
+    }
+
+    static void setVisible(String scene, boolean visible) {
+        blenderSnow.setVisible(visible && BlenderSnowFace.NAME.equals(scene));
+    }
+
     public static synchronized ClockFace get(String name) {
+        CrystalTreeFace crystal = crystalFace(name);
+        if (crystal != null) return crystal;
+        if (FirstSnowFace.NAME.equals(name)) return FIRST_SNOW;
+        if (BlenderSnowFace.NAME.equals(name)) return blenderSnow;
         for (ClockFace face : ALL) {
             if (face.name().equals(name)) {
                 return face;

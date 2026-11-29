@@ -24,6 +24,7 @@ public class ClockActivity extends Activity {
 
     private final Handler handler = new Handler();
     private ClockView view;
+    private boolean resumed;
     private BroadcastReceiver exitReceiver;
     private Runnable ticker;
     private long configStamp = -1L;
@@ -44,7 +45,7 @@ public class ClockActivity extends Activity {
         exitReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                finish();
+                if (!FaceRegistry.supportsGestures(routedFace) || !CrystalInteractionReceiver.active()) finish();
             }
         };
         registerReceiver(exitReceiver, new IntentFilter(ACTION_FINISH));
@@ -62,8 +63,11 @@ public class ClockActivity extends Activity {
                         routeFace();
                     }
                 }
-                view.invalidate();
-                handler.postDelayed(this, 33L);
+                if (resumed) view.invalidate();
+                long interval = 33;
+                if (FirstSnowFace.NAME.equals(routedFace)) interval = 24;
+                if (BlenderSnowFace.NAME.equals(routedFace)) interval = 20;
+                handler.postDelayed(this, interval);
             }
         };
         routeFace();
@@ -89,6 +93,8 @@ public class ClockActivity extends Activity {
         boolean closing = FactoryIdle.handles(routedFace);
         if (closing) FactoryIdle.close(this);
         routedFace = face;
+        view.setFace(face);
+        FaceRegistry.setVisible(face, resumed);
         if (factoryLaunch != null) handler.removeCallbacks(factoryLaunch);
         if (FactoryIdle.handles(face) && FactoryIdle.available(this)) {
             scheduleFactory(face, closing ? 220L : 0L);
@@ -108,6 +114,20 @@ public class ClockActivity extends Activity {
             }
         };
         handler.postDelayed(factoryLaunch, delay);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        FaceRegistry.setVisible(routedFace, true);
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        FaceRegistry.setVisible(routedFace, false);
+        super.onPause();
     }
 
     @Override

@@ -102,6 +102,7 @@ from __future__ import annotations
 import argparse
 import collections
 import hmac
+import base64
 import json
 import os
 import re
@@ -172,6 +173,9 @@ def make_handler(engine, token, roon_power=None):
     runtime_root = Path(engine.config.get("audio_runtime")
                         or (HERE.parent / "runtime"))
     audio_cache = AudioCache(runtime_root / "audio")
+    preview_lock = threading.Lock()
+    preview_frame = None
+    preview_watched_until = 0.
     music_provider = MusicProvider(engine.config,
                                    local_root=runtime_root / "music",
                                    runtime_root=runtime_root)
@@ -478,10 +482,12 @@ def make_handler(engine, token, roon_power=None):
                 return False
             return address in ("127.0.0.1", "::1", "localhost")
 
-        def _send(self, code, payload):
+        def _send(self, code, payload, no_store=False):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if no_store:
+                self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -499,6 +505,7 @@ def make_handler(engine, token, roon_power=None):
         # -- GET ---------------------------------------------------------------
 
         def do_GET(self):
+            nonlocal preview_frame, preview_watched_until
             url = urlparse(self.path)
             query = parse_qs(url.query)
 
@@ -532,6 +539,19 @@ def make_handler(engine, token, roon_power=None):
             # endpoint gives the page the token it needs, but only to a
             # request that came from this computer -- the host also listens
             # on the network, and there the token must not be handed out.
+            if url.path == "/gesture-debug":
+                if not self._from_this_machine():
+                    self._send(403, {"error": "调试窗口只允许在 Mac 本机访问"})
+                    return
+                body = (HERE / "web" / "gesture-debug.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if url.path == "/console-token":
                 if (not self._from_this_machine() or
                         self.headers.get("Host", "").split(":")[0] not in ("127.0.0.1", "localhost")):
@@ -544,6 +564,25 @@ def make_handler(engine, token, roon_power=None):
                 self._send(401, {"error": "unauthorized"})
                 return
 
+            if url.path == "/api/gesture/debug":
+                if not self._from_this_machine():
+                    self._send(403, {"error": "调试画面只允许在 Mac 本机访问"})
+                    return
+                now = time.monotonic()
+                with preview_lock:
+                    preview_watched_until = now + 2
+                    frame = preview_frame
+                    if frame and now - frame[0] > 1.5:
+                        preview_frame = frame = None
+                payload = {"active": engine.gesture_active()}
+                if frame and payload["active"]:
+                    stamp, jpeg, result = frame
+                    sequence = str(stamp)
+                    payload.update(result, sequence=sequence)
+                    if query.get("after", [""])[0] != sequence:
+                        payload["jpeg"] = base64.b64encode(jpeg).decode("ascii")
+                self._send(200, payload, no_store=True)
+                return
             if url.path == "/api/app-store":
                 self._send(200, engine.app_store.status())
                 return
@@ -556,6 +595,9 @@ def make_handler(engine, token, roon_power=None):
             if url.path == "/api/weather":
                 # The console card (设置 · 小应用 · 天气查询).
                 self._send(200, engine.weather.status())
+                return
+            if url.path == "/api/crystal-ball":
+                self._send(200, engine.clock.crystal_status())
                 return
             if url.path == "/api/clock":
                 # The console card (设置 · 小应用 · 待机时钟).
@@ -667,6 +709,12 @@ def make_handler(engine, token, roon_power=None):
                 self._send(200, payload)
                 return
             if url.path == "/api/commands":
+                observed = query.get("gesture_active", [""])[0]
+                if observed in ("0", "1"):
+                    engine.sync_gesture_active(observed == "1")
+                    if observed == "0":
+                        with preview_lock:
+                            preview_frame = None
                 after = query.get("after", ["-1"])[0]
                 try:
                     after_value = int(after)
@@ -890,16 +938,42 @@ def make_handler(engine, token, roon_power=None):
         # -- POST --------------------------------------------------------------
 
         def do_POST(self):
+            nonlocal preview_frame
             if not self._auth_ok():
                 self._send(401, {"error": "unauthorized"})
                 return
             url = urlparse(self.path)
+            if url.path == "/api/gesture/frame":
+                import gestures
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= gestures.MAX_JPEG:
+                        self.close_connection = True
+                        self._send(413, {"error": "手势图片大小无效"})
+                        return
+                    jpeg = self.rfile.read(length)
+                    result = gestures.recognize(jpeg)
+                except ValueError:
+                    self._send(400, {"error": "手势图片或模型无效"})
+                except RuntimeError:
+                    self._send(503, {"error": "Mac 无法运行手势模型"})
+                else:
+                    with preview_lock:
+                        now = time.monotonic()
+                        preview_frame = ((now, jpeg, result)
+                                         if now < preview_watched_until and engine.gesture_active()
+                                         else None)
+                    self._send(200, result)
+                return
             body = self._read_json()
 
             try:
                 if url.path == "/api/event":
                     was_playing = engine.audio_state == "playing"
                     result = engine.handle_event(body)
+                    if body.get("type") == "gesture_camera_state" and body.get("active") is not True:
+                        with preview_lock:
+                            preview_frame = None
                     if (was_playing and result.get("intent") == "audio_ack"
                             and body.get("type") == "playback_done"
                             and music_provider.shuffle_enabled()):
@@ -1020,6 +1094,27 @@ def make_handler(engine, token, roon_power=None):
                     # and vanishes on reboot, so this is the card-level
                     # fix for "weather card stopped working".
                     self._send(200, engine.weather.fix_wiring())
+                    return
+                if url.path == "/api/crystal-ball/gesture":
+                    try:
+                        with engine.app_store.lock:
+                            state = engine.clock.set_gesture_continuous(body.get("continuous"))
+                    except ValueError as error:
+                        self._send(400, {"error": str(error)})
+                        return
+                    self._send(200, state)
+                    return
+                if url.path == "/api/crystal-ball/scene":
+                    try:
+                        with engine.app_store.lock:
+                            state = engine.clock.set_crystal_scene(body.get("scene"))
+                    except ValueError as error:
+                        self._send(400, {"error": str(error)})
+                        return
+                    except RuntimeError as error:
+                        self._send(503, {"error": str(error)})
+                        return
+                    self._send(200, state)
                     return
                 if url.path == "/api/clock/face":
                     # Switch the standby clock's face on the device

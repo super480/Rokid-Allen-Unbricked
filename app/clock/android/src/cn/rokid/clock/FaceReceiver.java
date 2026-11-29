@@ -24,9 +24,10 @@ public class FaceReceiver extends BroadcastReceiver {
         FaceRegistry.init(context);
         String current = FaceRegistry.readCurrentFace();
         String resolved = "next".equals(wanted) ? FaceRegistry.next(current) : wanted;
-        if (!FaceRegistry.names().contains(resolved)) {
+        if (!FaceRegistry.isScene(resolved) && !FaceRegistry.names().contains(resolved)) {
             return;
         }
         FaceRegistry.writeCurrentFace(resolved);
+        if (resolved.equals(FaceRegistry.readCurrentFace())) setResultCode(1);
     }
 }

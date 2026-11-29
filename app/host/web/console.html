@@ -1144,6 +1144,14 @@
           <!-- 小应用：查询类卡片，语音与控制台共用同一个 service -->
           <div class="tabpane" id="tab-miniapps">
 <div id="appstore-grid" class="appstore-grid" aria-label="应用商店"><article class="store-tile" data-store-app="codex_usage"><h3>Codex 用量</h3><img src="/app-previews/codex_usage.svg" alt="Codex 用量界面预览" loading="lazy"><div class="store-actions"><button class="btn" data-store-toggle="codex_usage" disabled>读取中…</button><button class="btn" data-store-settings="codex_usage">设置</button></div></article><article class="store-tile" data-store-app="network_speed"><h3>网络速度</h3><img src="/app-previews/network_speed.png" alt="网络速度界面预览" loading="lazy"><div class="store-actions"><button class="btn" data-store-toggle="network_speed" disabled>读取中…</button><button class="btn" data-store-settings="network_speed">设置</button></div></article><article class="store-tile" data-store-app="system_resources"><h3>系统资源</h3><img src="/app-previews/system_resources.png" alt="系统资源界面预览" loading="lazy"><div class="store-actions"><button class="btn" data-store-toggle="system_resources" disabled>读取中…</button><button class="btn" data-store-settings="system_resources">设置</button></div></article><article class="store-tile" data-store-app="weather"><h3>天气查询</h3><img src="/app-previews/weather.png" alt="天气查询界面预览" loading="lazy"><div class="store-actions"><button class="btn" data-store-toggle="weather" disabled>读取中…</button><button class="btn" data-store-settings="weather">设置</button></div></article><article class="store-tile" data-store-app="clock"><h3>待机时钟</h3><img src="/app-previews/clock.png" alt="待机时钟界面预览" loading="lazy"><div class="store-actions"><button class="btn" data-store-toggle="clock" disabled>读取中…</button><button class="btn" data-store-settings="clock">设置</button></div></article>
+              <article class="store-tile" data-store-app="crystal_ball">
+                <h3>赛博水晶球</h3>
+                <img src="/app-previews/crystal_ball.png" alt="赛博水晶球画面预览" loading="lazy">
+                <div class="store-actions">
+                  <button class="btn" data-store-toggle="crystal_ball" disabled>读取中…</button>
+                  <button class="btn" data-store-settings="crystal_ball">设置</button>
+                </div>
+              </article>
               <article class="store-tile" data-store-app="bambu_print">
                 <h3>打印进度</h3>
                 <img src="/app-previews/bambu_print.svg" alt="打印进度卡片预览" loading="lazy">
@@ -1320,6 +1328,22 @@
                 </div>
               </div>
             </div></section>
+            <section data-app-settings="crystal_ball" hidden>
+              <div class="card">
+                <h3>待机画面</h3>
+                <div class="row" id="crystal-scenes"></div>
+                <div class="row">
+                  <label for="crystal-continuous">持续识别（下次开启生效）</label>
+                  <input type="checkbox" class="switch" id="crystal-continuous" disabled>
+                </div>
+                <div class="row">
+                  <a class="btn" href="/gesture-debug" target="_blank" rel="noopener">打开视频调试</a>
+                </div>
+                <div class="hintline">说“若琪，别看了”退出。关闭持续识别后，15 秒自动退出。</div>
+                <div class="hintline" id="crystal-status" role="status"></div>
+                <div class="hintline">启用粒子圣诞树后，说“若琪，看我”。张掌让粒子散开，握拳让粒子聚拢。</div>
+              </div>
+            </section>
             <section data-app-settings="bambu_print" hidden>
               <form class="card" id="bambu-form" autocomplete="off">
                 <div class="card-title">拓竹局域网连接</div>
@@ -2281,13 +2305,14 @@ function openAppSettings(id) {
   const title = document.querySelector(`[data-store-app="${id}"] h3`).textContent;
   $("panetitle").textContent = title;
   $("panesub").textContent = "应用设置";
-  $("appstore-query-notes").hidden = ['weather', 'clock', 'bambu_print'].includes(id);
+  $("appstore-query-notes").hidden = ['weather', 'clock', 'bambu_print', 'crystal_ball'].includes(id);
   $("appstore-grid").style.display = "none";
   $("appstore-detail").hidden = false;
   document.querySelectorAll('[data-app-settings]').forEach(el => el.hidden = el.dataset.appSettings !== id);
   $("appstore-status").textContent = "";
   $("appstore-detail").closest('.settings-content').scrollTop = 0;
   if (id === 'bambu_print') loadBambuSettings();
+  if (id === 'crystal_ball') loadCrystalBall();
 }
 function renderAppStore(info) {
   for (const app of info.apps || []) {
@@ -2321,6 +2346,44 @@ document.querySelectorAll('[data-store-toggle]').forEach(button => {
     finally { button.disabled = false; }
   };
 });
+
+async function loadCrystalBall(scene, options) {
+  const row = $("crystal-scenes");
+  const status = $("crystal-status");
+  const continuous = $("crystal-continuous");
+  const previousMode = continuous.checked;
+  continuous.disabled = true;
+  status.textContent = "读取中…";
+  row.querySelectorAll("button").forEach(button => button.disabled = true);
+  try {
+    let info;
+    if (options !== undefined) info = await apiPost("/api/crystal-ball/gesture", options);
+    else if (scene !== undefined) info = await apiPost("/api/crystal-ball/scene", {scene});
+    else info = await apiGet("/api/crystal-ball");
+    continuous.checked = info.gesture_continuous;
+    continuous.disabled = false;
+    row.replaceChildren();
+    for (const item of [...info.scenes, {id:"", name:"恢复时钟表盘"}]) {
+      const button = document.createElement("button");
+      button.className = "btn";
+      button.textContent = item.name;
+      button.disabled = item.id === info.active_scene;
+      button.onclick = () => loadCrystalBall(item.id);
+      row.appendChild(button);
+    }
+    const active = info.scenes.find(item => item.id === info.active_scene);
+    status.textContent = active ? "当前待机画面：" + active.name : "当前使用时钟表盘";
+  } catch (error) {
+    status.textContent = error.message;
+    continuous.checked = options === undefined ? previousMode : !options.continuous;
+    continuous.disabled = false;
+    row.querySelectorAll("button").forEach(button => button.disabled = false);
+  }
+}
+
+$("crystal-continuous").onchange = function () {
+  loadCrystalBall(undefined, {continuous: this.checked});
+};
 
 function fillBambuSettings(info) {
   $("bambu-host").value = info.host;

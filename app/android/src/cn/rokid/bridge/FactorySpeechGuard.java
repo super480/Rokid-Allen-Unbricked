@@ -19,6 +19,7 @@ final class FactorySpeechGuard {
     // that is being cleared and never plays (the engine then answers every
     // later request with error 2). Callers wait a moment after a cancel.
     private volatile long lastCancelAt=0;
+    private volatile boolean gestureMode;
     private static final Pattern PID=Pattern.compile("doRequest: pid = (\\d+), req = ");
     private static final Pattern ID=Pattern.compile("tts\\.WSThread: seqno: \\\"(\\d+)\\\"\\s*$");
     private static final Pattern ASR=Pattern.compile("toStringResult: \\+ type 4 action null nlp null.*? asr (.*?) energy [-\\d.]+$");
@@ -30,6 +31,7 @@ final class FactorySpeechGuard {
     void direct(int mode){gate.direct(mode);}
     /** The bridge's own MediaPlayer is on screen; control words are ours. */
     void bridgePlaying(boolean value){gate.bridgePlaying(value);}
+    void gestureMode(boolean value){gestureMode=value;}
     /** Take the factory-skill rule the host sends down. */
     void rule(String regex){gate.rule(regex);}
     /** Take the home-control (HA) rule the host sends down; empty resets. */
@@ -77,8 +79,13 @@ final class FactorySpeechGuard {
                     // nothing usable. That is not a sentence: forwarding it
                     // would make the host answer a bare word.
                     if(heard!=null&&!heard.trim().isEmpty()&&!"null".equals(heard.trim())){
-                        gate.asr(heard,android.os.SystemClock.elapsedRealtime());
-                        listener.record("asr heard: "+heard);
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (gestureMode) {
+                            gate.suppress(now, 6000L);
+                        } else {
+                            gate.asr(heard, now);
+                            listener.record("asr heard: "+heard);
+                        }
                     }
                 }
                 int[] submitted=SpeechGate.submission(line);

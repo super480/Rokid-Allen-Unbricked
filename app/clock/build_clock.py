@@ -54,7 +54,9 @@ with zipfile.ZipFile(OUT / "unsigned.apk", "a", compression=zipfile.ZIP_DEFLATED
     for path in sorted((ROOT / "android/assets").rglob("*")):
         if path.is_file() and not path.name.startswith("."):
             rel = path.relative_to(ROOT / "android/assets")
-            archive.write(path, "assets/" + str(rel), compress_type=zipfile.ZIP_DEFLATED)
+            # The indexed scene reader needs a seekable file descriptor into the APK.
+            compression = zipfile.ZIP_STORED if path.suffix == ".frames" else zipfile.ZIP_DEFLATED
+            archive.write(path, "assets/" + str(rel), compress_type=compression)
 
 run(BT / "zipalign", "-f", "4", OUT / "unsigned.apk", OUT / "aligned.apk")
 

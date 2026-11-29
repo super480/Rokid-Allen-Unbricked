@@ -6,6 +6,7 @@ CATALOG = (
     ("codex_usage", "Codex 用量"), ("network_speed", "网络速度"),
     ("system_resources", "系统资源"), ("weather", "天气查询"),
     ("clock", "待机时钟"), ("bambu_print", "打印进度"),
+    ("crystal_ball", "赛博水晶球"),
 )
 APP_IDS = frozenset(row[0] for row in CATALOG)
 
@@ -17,7 +18,7 @@ def preview_file(key):
 def is_installed(engine, app_id):
     config = getattr(engine, "config", {}) or {}
     saved = ((config.get("app_store") or {}).get("installed") or {})
-    return saved.get(app_id, app_id != "bambu_print") is not False
+    return saved.get(app_id, app_id not in ("bambu_print", "crystal_ball")) is not False
 
 
 class AppStore:
@@ -48,12 +49,20 @@ class AppStore:
             previous = dict(state)
             state[app_id] = installed
             api = getattr(self.engine, "weather_api", None) if app_id == "weather" else None
+            previous_scene = None
             try:
+                if app_id == "crystal_ball" and not installed:
+                    scene = self.engine.clock.crystal_status()["active_scene"]
+                    if scene:
+                        self.engine.clock.set_crystal_scene("")
+                        previous_scene = scene
                 if api is not None:
                     api.start() if self.engine.weather.enabled else api.stop()
                 self.engine._save_config(strict=True)
             except Exception:
                 state.clear(); state.update(previous)
+                if previous_scene:
+                    self.engine.clock.set_crystal_scene(previous_scene)
                 if app_id == "clock":
                     self.engine.clock.set_available(not installed)
                 if api is not None:

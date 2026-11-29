@@ -61,6 +61,7 @@ public final class BridgeService extends Service {
      */
     private static final String[] CARD_PACKAGES = {
             "com.rokid.weather1",
+            "com.rokid.app.r5ef240ab9f64416fa0c9c69efd8e347e",
     };
 
     /** Screen state, agent id and the line shown under the character. */
@@ -76,6 +77,12 @@ public final class BridgeService extends Service {
     private AvatarView overlay;
     private android.view.WindowManager windows;
     private final Handler main = new Handler();
+    private volatile GestureCamera gestureCamera;
+
+    private boolean gestureActive() {
+        GestureCamera camera = gestureCamera;
+        return camera != null && camera.active();
+    }
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     /** A card app holds the foreground; the character stays off the screen. */
     private volatile boolean cardForeground = false;
@@ -380,6 +387,7 @@ public final class BridgeService extends Service {
             int prop = bundle.getInt("prop", -1);
             if (prop == 108 || prop == 109) {
                 if (speechGuard != null) speechGuard.wake(prop);
+                if (gestureActive()) return;
                 uiState = "listening";
                 post(obj("type", "wake"));
             }
@@ -440,6 +448,16 @@ public final class BridgeService extends Service {
     }
 
     private void sendText(String text, String source) {
+        if (gestureActive()) {
+            if (SpeechGate.stopsGesture(text)) {
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (gestureActive()) gestureCamera.stop();
+                    }
+                });
+            }
+            return;
+        }
         JSONObject event = obj("type", "asr_final");
         // Whether the factory owns this turn. The host needs it to decide
         // who answers: in hybrid mode the factory keeps its skills, and
@@ -494,7 +512,8 @@ public final class BridgeService extends Service {
             if (enabled && !base.isEmpty() && !token.isEmpty()) {
                 try {
                     JSONObject response = new JSONObject(request("GET",
-                            "/api/commands?after=" + (cursor < 0 ? "latest" : String.valueOf(cursor)),
+                            "/api/commands?after=" + (cursor < 0 ? "latest" : String.valueOf(cursor))
+                                    + "&gesture_active=" + (gestureActive() ? "1" : "0"),
                             null));
                     String server = response.optString("server_instance_id");
                     if (!bootId.isEmpty() && !server.isEmpty() && !bootId.equals(server)) {
@@ -605,6 +624,26 @@ public final class BridgeService extends Service {
         if ("set_volume".equals(type)) applyVolume(command);
         if ("roon_now".equals(type)) showRoonNowPlaying(command);
         if ("miniapp_card".equals(type)) handleMiniAppCard(command);
+        if ("gesture_camera".equals(type)) {
+            if ("start".equals(command.optString("action"))) {
+                double age = System.currentTimeMillis() / 1000.0 - command.optDouble("timestamp", 0);
+                if (age > 10) return;
+                if (gestureCamera == null) {
+                    gestureCamera = new GestureCamera(this, main, new GestureCamera.Speaker() {
+                        @Override public void speak(String text) { BridgeService.this.speak(text); }
+                        @Override public void activeChanged(boolean active) {
+                            if (speechGuard != null) speechGuard.gestureMode(active);
+                            JSONObject event = obj("type", "gesture_camera_state");
+                            try { event.put("active", active); } catch (Exception ignored) {}
+                            post(event);
+                        }
+                    });
+                }
+                gestureCamera.start(base, token, command.optBoolean("continuous", true));
+            } else if (gestureCamera != null) {
+                gestureCamera.stop();
+            }
+        }
         if ("notification".equals(type)) uiText = command.optString("text", "");
     }
 
@@ -1634,6 +1673,7 @@ public final class BridgeService extends Service {
 
     public void onDestroy() {
         alive = false;
+        if (gestureCamera != null) gestureCamera.close();
         stopAudio(false);
         hideMiniCard();
         releaseMiniCardWakeLock();
