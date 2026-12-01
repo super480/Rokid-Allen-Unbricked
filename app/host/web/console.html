@@ -1152,6 +1152,14 @@
                   <button class="btn" data-store-settings="crystal_ball">设置</button>
                 </div>
               </article>
+              <article class="store-tile" data-store-app="video_play">
+                <h3>视频播放</h3>
+                <img src="/app-previews/video_play.png" alt="圆形视频播放预览" loading="lazy">
+                <div class="store-actions">
+                  <button class="btn" data-store-toggle="video_play" disabled>读取中…</button>
+                  <button class="btn" data-store-settings="video_play">设置</button>
+                </div>
+              </article>
               <article class="store-tile" data-store-app="bambu_print">
                 <h3>打印进度</h3>
                 <img src="/app-previews/bambu_print.svg" alt="打印进度卡片预览" loading="lazy">
@@ -1342,6 +1350,16 @@
                 <div class="hintline">说“若琪，别看了”退出。关闭持续识别后，15 秒自动退出。</div>
                 <div class="hintline" id="crystal-status" role="status"></div>
                 <div class="hintline">启用粒子圣诞树后，说“若琪，看我”。张掌让粒子散开，握拳让粒子聚拢。</div>
+              </div>
+            </section>
+            <section data-app-settings="video_play" hidden>
+              <div class="card">
+                <h3>Pigeonpop 疯狂的鸽子舞</h3>
+                <div class="row">
+                  <button class="btn primary" id="video-start">在若琪播放</button>
+                  <button class="btn" id="video-stop">停止播放</button>
+                </div>
+                <div class="hintline" role="status" id="video-status"></div>
               </div>
             </section>
             <section data-app-settings="bambu_print" hidden>
@@ -2305,7 +2323,7 @@ function openAppSettings(id) {
   const title = document.querySelector(`[data-store-app="${id}"] h3`).textContent;
   $("panetitle").textContent = title;
   $("panesub").textContent = "应用设置";
-  $("appstore-query-notes").hidden = ['weather', 'clock', 'bambu_print', 'crystal_ball'].includes(id);
+  $("appstore-query-notes").hidden = ['weather', 'clock', 'bambu_print', 'crystal_ball', 'video_play'].includes(id);
   $("appstore-grid").style.display = "none";
   $("appstore-detail").hidden = false;
   document.querySelectorAll('[data-app-settings]').forEach(el => el.hidden = el.dataset.appSettings !== id);
@@ -2346,6 +2364,23 @@ document.querySelectorAll('[data-store-toggle]').forEach(button => {
     finally { button.disabled = false; }
   };
 });
+
+async function controlVideo(action) {
+  const status = $("video-status");
+  const start = $("video-start");
+  const stop = $("video-stop");
+  start.disabled = stop.disabled = true;
+  try {
+    await apiPost("/api/video-play", {action});
+    status.textContent = action === "play" ? "播放指令已发送到若琪" : "停止指令已发送到若琪";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    start.disabled = stop.disabled = false;
+  }
+}
+$("video-start").onclick = () => controlVideo("play");
+$("video-stop").onclick = () => controlVideo("stop");
 
 async function loadCrystalBall(scene, options) {
   const row = $("crystal-scenes");

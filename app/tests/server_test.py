@@ -295,6 +295,17 @@ class ServerTest(unittest.TestCase):
 
     # -- a device that just connected ----------------------------------------
 
+    def test_bridge_health_requires_a_bridge_poll(self):
+        def age():
+            _, body, _ = self.get("/api/bridge-health", self.token)
+            return json.loads(body)["poll_age_seconds"]
+
+        self.assertIsNone(age())
+        self.get("/api/commands?after=-1", self.token)
+        self.assertIsNone(age())
+        self.get("/api/commands?after=latest&gesture_active=0", self.token)
+        self.assertIsNotNone(age())
+
     def test_a_fresh_device_gets_the_current_display_state(self):
         # The overlay on the speaker is built from a display command. A
         # device that was restarted asks for the newest command and never

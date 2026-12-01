@@ -45,6 +45,16 @@ class GestureSessionTest(unittest.TestCase):
         self.engine.handle_event({"type": "gesture_camera_state", "active": False})
         self.assertFalse(self.engine.gesture_active())
 
+    def test_dance_voice_uses_existing_video_player_and_deduplicates(self):
+        with patch("video_play.control") as play:
+            result = self.utterance("若琪，跳个舞")
+            self.assertEqual(result, {"accepted": True, "intent": "video_play", "applied": True})
+            play.assert_called_once_with(self.engine, "play")
+            replay = self.engine.handle_event({"type": "asr_final", "text": "跳个舞",
+                                               "source": "rokid", "request_id": "second-event"})
+            self.assertTrue(replay["duplicate"])
+            self.assertEqual(play.call_count, 1)
+
     def test_debug_preview_requires_auth_and_clears_when_camera_closes(self):
         handler = make_handler(self.engine, "test-token")
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)

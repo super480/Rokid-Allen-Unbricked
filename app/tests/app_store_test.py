@@ -24,8 +24,8 @@ class StoreTest(unittest.TestCase):
 
     def test_defaults_preserve_existing_apps(self):
         apps = self.store.status()['apps']
-        self.assertEqual(len(apps), 7)
-        self.assertEqual([a['id'] for a in apps if not a['installed']], ['bambu_print', 'crystal_ball'])
+        self.assertEqual(len(apps), 8)
+        self.assertEqual([a['id'] for a in apps if not a['installed']], ['bambu_print', 'crystal_ball', 'video_play'])
 
     def test_crystal_scene_restores_previous_clock_when_removed(self):
         self.engine.clock = ClockService(self.engine, self.engine.config['clock'])
@@ -38,6 +38,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.engine.clock.set_crystal_scene('first_snow')['active_scene'], 'first_snow')
         self.assertEqual(self.engine.clock.set_crystal_scene('crystal_clock')['active_scene'], 'crystal_clock')
         self.assertEqual(self.engine.clock.set_crystal_scene('blender_first_snow')['active_scene'], 'blender_first_snow')
+        self.assertEqual(self.engine.clock.set_crystal_scene('star_island')['active_scene'], 'star_island')
         self.store.set_installed('crystal_ball', False)
         saved = json.loads(self.path.read_text())
         self.assertEqual(saved['clock']['face'], 'forest')

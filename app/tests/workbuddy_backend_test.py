@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 
@@ -93,7 +94,7 @@ class WorkBuddyBackendTest(unittest.TestCase):
         # A signed-in account is ready; the model comes from the catalogue.
         ok, detail = self.make(auth={"access_token": "k"}).health()
         self.assertTrue(ok)
-        self.assertIn("hy3", detail)
+        self.assertIn(workbuddy_module.DEFAULT_MODEL, detail)
 
     def test_the_endpoint_is_built_from_the_base_url(self):
         self.assertEqual(
@@ -237,10 +238,36 @@ class WorkBuddyBackendTest(unittest.TestCase):
 
     def test_models_offers_the_chosen_one_first(self):
         backend = self.make(auth={"base_url": "https://x.test",
-                                  "access_token": "tok", "model": "hy3"})
+                                  "access_token": "tok", "model": "glm-5.1"})
         names = backend.models()
-        self.assertEqual(names[0], "hy3")
-        self.assertIn("hy4-preview", names)
+        self.assertEqual(names[0], "glm-5.1")
+        self.assertIn("auto", names)
+
+    def test_model_catalogue_comes_from_the_cli_agents_picker(self):
+        # The console must mirror exactly the models the WorkBuddy chat UI
+        # offers. Those live in agents[name=cli].models, not in the top-level
+        # `models` catalogue (which mixes in completion/image/paid ids).
+        product = {
+            "models": [{"id": "internal-paid", "maxOutputTokens": 1000}],
+            "agents": [
+                {"name": "compact", "models": ["lite"]},
+                {"name": "cli", "models": ["auto", "glm-6-fresh", "kimi-k2.5"]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "product.json"
+            path.write_text(json.dumps(product), encoding="utf-8")
+            with mock.patch.object(workbuddy_module, "_PRODUCT_PATHS",
+                                   (str(path),)):
+                names = workbuddy_module.live_models()
+        self.assertEqual(names, ("auto", "glm-6-fresh", "kimi-k2.5"))
+        self.assertNotIn("lite", names)
+        self.assertNotIn("internal-paid", names)
+
+    def test_model_catalogue_falls_back_without_the_app(self):
+        with mock.patch.object(workbuddy_module, "_PRODUCT_PATHS", ()):
+            self.assertEqual(workbuddy_module.live_models(),
+                             workbuddy_module.WORKBUDDY_MODELS)
 
     def test_switching_the_model_keeps_it_for_the_next_turn(self):
         backend = self.make(auth={"base_url": "https://x.test",

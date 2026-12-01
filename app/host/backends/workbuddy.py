@@ -33,26 +33,64 @@ from backends.workbuddy_oauth import WorkBuddyOAuth
 # here; an international one is refused with 401.
 MODEL_BASE = "https://copilot.tencent.com"
 
-# The models WorkBuddy serves. The list is the one the account can reach,
-# so the menu never offers a model that would be refused.
+# The models the WorkBuddy chat UI actually offers. The authoritative list
+# is `agents[name=cli].models` in the app's product.json -- NOT the whole
+# `models` catalogue, which also contains completion/image/video models and
+# paid/internal ids the user never sees in the picker. A hardcoded copy goes
+# stale when the app updates, so read the live list with this as fallback.
 WORKBUDDY_MODELS = (
-    "hy4-preview",
-    "hy3",
-    "hy3-x",
-    "deepseek-v4.1-flash",
-    "deepseek-v4-pro",
-    "glm-5.3",
-    "glm-5.3-flash",
-    "glm-5.2",
-    "step-5-preview",
-    "kimi-k3.1-pro",
-    "kimi-k2.8-preview",
-    "minimax-m3.1-flash",
-    "mimo-v2.6-pro",
+    "auto",
+    "glm-5v-turbo",
+    "glm-5.1",
+    "glm-5.0-turbo",
+    "glm-5.0",
+    "glm-4.7",
+    "kimi-k2.5",
+    "minimax-m2.7",
+    "deepseek-v3-2-volc",
 )
 
+# product.json lives inside the installed app, outside this repository.
+# Several editions ship side by side; prefer the general one.
+_PRODUCT_PATHS = (
+    "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
+    "cli/product.json",
+    "/Applications/CodeBuddy.app/Contents/Resources/app.asar.unpacked/"
+    "cli/product.json",
+)
+
+
+def _product_models():
+    """Model ids shown in the WorkBuddy chat picker, or ().
+
+    Read `agents[name=cli].models`: that is the list the desktop app renders
+    in its model menu. Reading the top-level `models` catalogue instead would
+    offer dozens of ids the user cannot pick (and stale paid ones).
+    """
+    for path in _PRODUCT_PATHS:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        for agent in data.get("agents") or ():
+            if not isinstance(agent, dict):
+                continue
+            if str(agent.get("name") or "") != "cli":
+                continue
+            ids = [str(m).strip() for m in (agent.get("models") or ())
+                   if str(m).strip()]
+            if ids:
+                return tuple(ids)
+    return ()
+
+
+def live_models():
+    """The catalogue to show: installed app first, hardcoded fallback last."""
+    return _product_models() or WORKBUDDY_MODELS
+
 # The model used when nothing else is chosen.
-DEFAULT_MODEL = "hy3"
+DEFAULT_MODEL = "auto"
 
 # How many turns of the conversation are kept. The history travels with
 # every request, so it has to stay short.
@@ -162,7 +200,7 @@ class WorkBuddyBackend(OpenAiCompatBackend):
         names = []
         if self.model:
             names.append(self.model)
-        for name in WORKBUDDY_MODELS:
+        for name in live_models():
             if name not in names:
                 names.append(name)
         return names

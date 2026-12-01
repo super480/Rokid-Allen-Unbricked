@@ -66,7 +66,7 @@ public class ClockActivity extends Activity {
                 if (resumed) view.invalidate();
                 long interval = 33;
                 if (FirstSnowFace.NAME.equals(routedFace)) interval = 24;
-                if (BlenderSnowFace.NAME.equals(routedFace)) interval = 20;
+                if (BlenderSnowFace.NAME.equals(routedFace) || StarIslandFace.NAME.equals(routedFace)) interval = 20;
                 handler.postDelayed(this, interval);
             }
         };

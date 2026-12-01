@@ -57,7 +57,7 @@ let id = 1; const pend = new Map();
       scroll:document.querySelector('.settings-content').scrollHeight > document.querySelector('.settings-content').clientHeight,
       rows:tiles.map(t=>Math.round(t.getBoundingClientRect().top))};
   })()`);
-  check("应用商店三列小卡片、截图及双按钮", catalog.title==='应用商店' && catalog.count===7
+  check("应用商店三列小卡片、截图及双按钮", catalog.title==='应用商店' && catalog.count===8
     && catalog.cols===3 && catalog.ready && catalog.rows[0]===catalog.rows[2] && catalog.rows[3]>catalog.rows[0], catalog);
   check("应用目录可以纵向滚动",catalog.scroll,catalog);
   await ev(`document.querySelector('[data-store-settings="network_speed"]').click()`);

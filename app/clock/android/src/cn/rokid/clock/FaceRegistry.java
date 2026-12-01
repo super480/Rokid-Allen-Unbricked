@@ -29,6 +29,7 @@ public final class FaceRegistry {
     private static final List<ClockFace> ALL = new ArrayList<ClockFace>();
     private static final CrystalTreeFace CRYSTAL_TREE = new CrystalTreeFace(false);
     private static final CrystalTreeFace CRYSTAL_CLOCK = new CrystalTreeFace(true);
+    private static final StarIslandFace STAR_ISLAND = new StarIslandFace();
     private static final FirstSnowFace FIRST_SNOW = new FirstSnowFace();
     private static final SnowMotion BLENDER_MOTION = new SnowMotion(1f / 28, false, "Open_Palm", .09f);
     private static BlenderSnowFace blenderSnow;
@@ -96,7 +97,7 @@ public final class FaceRegistry {
 
     static boolean supportsGestures(String name) {
         return crystalFace(name) != null || FirstSnowFace.NAME.equals(name)
-                || BlenderSnowFace.NAME.equals(name);
+                || BlenderSnowFace.NAME.equals(name) || StarIslandFace.NAME.equals(name);
     }
 
     private static CrystalTreeFace crystalFace(String name) {
@@ -106,6 +107,10 @@ public final class FaceRegistry {
     }
 
     static void handleGesture(String name, String gesture, float palmX, float palmY) {
+        if (StarIslandFace.NAME.equals(name)) {
+            STAR_ISLAND.gesture(gesture, palmX, palmY);
+            return;
+        }
         if (FirstSnowFace.NAME.equals(name)) {
             FIRST_SNOW.motion.gesture(gesture, palmX);
             return;
@@ -134,6 +139,7 @@ public final class FaceRegistry {
     public static synchronized ClockFace get(String name) {
         CrystalTreeFace crystal = crystalFace(name);
         if (crystal != null) return crystal;
+        if (StarIslandFace.NAME.equals(name)) return STAR_ISLAND;
         if (FirstSnowFace.NAME.equals(name)) return FIRST_SNOW;
         if (BlenderSnowFace.NAME.equals(name)) return blenderSnow;
         for (ClockFace face : ALL) {

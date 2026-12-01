@@ -176,6 +176,7 @@ def make_handler(engine, token, roon_power=None):
     preview_lock = threading.Lock()
     preview_frame = None
     preview_watched_until = 0.
+    last_bridge_poll = None
     music_provider = MusicProvider(engine.config,
                                    local_root=runtime_root / "music",
                                    runtime_root=runtime_root)
@@ -505,7 +506,7 @@ def make_handler(engine, token, roon_power=None):
         # -- GET ---------------------------------------------------------------
 
         def do_GET(self):
-            nonlocal preview_frame, preview_watched_until
+            nonlocal preview_frame, preview_watched_until, last_bridge_poll
             url = urlparse(self.path)
             query = parse_qs(url.query)
 
@@ -708,9 +709,15 @@ def make_handler(engine, token, roon_power=None):
                 payload["art"] = available_art()
                 self._send(200, payload)
                 return
+            if url.path == "/api/bridge-health":
+                latest = last_bridge_poll
+                age = None if latest is None else time.monotonic() - latest
+                self._send(200, {"poll_age_seconds": age}, no_store=True)
+                return
             if url.path == "/api/commands":
                 observed = query.get("gesture_active", [""])[0]
                 if observed in ("0", "1"):
+                    last_bridge_poll = time.monotonic()
                     engine.sync_gesture_active(observed == "1")
                     if observed == "0":
                         with preview_lock:
@@ -996,6 +1003,17 @@ def make_handler(engine, token, roon_power=None):
                     event = {"type": "text", "text": body.get("text", ""),
                              "request_id": request_id, "source": "console"}
                     self._send(200, engine.handle_event(event))
+                    return
+                if url.path == "/api/video-play":
+                    import video_play
+                    try:
+                        result = video_play.control(engine, body.get("action"))
+                    except ValueError as error:
+                        self._send(400, {"error": str(error)})
+                    except RuntimeError as error:
+                        self._send(503, {"error": str(error)})
+                    else:
+                        self._send(200, result)
                     return
                 if url.path == "/api/app-store/install":
                     try:

@@ -141,7 +141,7 @@ final class SpeechGate {
         if(text.isEmpty()||text.equals("null"))return;
         // Any music turn silences the factory's canned notice for a few
         // seconds, even when this turn was not taken by the host.
-        if(musicTurn(text) || "看我".equals(text) || stopsGesture(text))
+        if(musicTurn(text) || "看我".equals(text) || "跳个舞".equals(text) || stopsGesture(text))
             suppress(now,SUPPRESS_MILLIS);
         // Our own MediaPlayer is running: a control word belongs to the
         // host, whichever direct mode is on. Take the turn before the

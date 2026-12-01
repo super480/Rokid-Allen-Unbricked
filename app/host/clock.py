@@ -37,6 +37,7 @@ BUILTIN_FACES = ("grid", "digital", "orbit", "weekday", "minimal", "lagoon", "mi
 
 CRYSTAL_SCENES = {
     "crystal_tree": "粒子圣诞树",
+    "star_island": "星海浮岛",
     "first_snow": "路灯下的初雪",
     "crystal_clock": "粒子时钟",
     "blender_first_snow": "初雪 · Blender 原景",

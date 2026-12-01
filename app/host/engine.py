@@ -2104,6 +2104,15 @@ class Engine:
             self.emit("gesture_camera", action=action, continuous=self.clock.gesture_continuous)
             return {"accepted": True, "intent": "gesture_camera", "action": action}
 
+        if not typed and normalized == "跳个舞":
+            from video_play import control as control_video
+            try:
+                control_video(self, "play")
+            except (ValueError, RuntimeError) as error:
+                self.emit("speak", agent="none", text=str(error), request_id=request_id)
+                return {"accepted": True, "intent": "video_play", "applied": False}
+            return {"accepted": True, "intent": "video_play", "applied": True}
+
         # Playback controls belong to the speaker's own MediaPlayer, not
         # to an assistant. They must be taken before parse_intent: "停止"
         # is also a stop-talking word, and with an assistant selected the

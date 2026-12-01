@@ -1,11 +1,14 @@
 package cn.rokid.clock;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PathMeasure;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
+import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.os.SystemClock;
 
 import java.util.Calendar;
@@ -15,12 +18,6 @@ import java.util.Random;
 final class CrystalTreeFace implements ClockFace {
     static final String NAME = "crystal_tree";
     static final String CLOCK_NAME = "crystal_clock";
-    // Seven-segment glyphs, in local cell coordinates.
-    private static final int[] SEGMENTS = {63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
-    private static final float[][] STROKES = {
-        {8,0,48,0}, {56,8,56,55}, {56,69,56,116}, {8,124,48,124},
-        {0,69,0,116}, {0,8,0,55}, {8,62,48,62}
-    };
     private static final int PARTICLE_COUNT = 440;
     private static final int[] PALETTE = {0xff5fe9ba, 0xff73dec5, 0xffdca942, 0xffffecad, 0xfffa727b};
     private final Particle[] particles = new Particle[PARTICLE_COUNT];
@@ -32,7 +29,6 @@ final class CrystalTreeFace implements ClockFace {
 
     private final boolean clock;
     private static final int CELL_POINTS = PARTICLE_COUNT / 4;
-    private static final float CLOCK_STROKE = 28f;
     private static final long MORPH_MS = 840;
     private final float[][] clockGlyphs;
     private final float[] clockFrom;
@@ -126,20 +122,70 @@ final class CrystalTreeFace implements ClockFace {
     }
 
     private static float[][] makeClockGlyphs() {
+        final int width = 96;
+        final int height = 144;
         float[][] glyphs = new float[10][CELL_POINTS * 2];
-        Path shape = new Path();
+        Bitmap mask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas raster = new Canvas(mask);
+        Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        ink.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        Rect bounds = new Rect();
+        int[] pixels = new int[width * height];
         for (int digit = 0; digit < glyphs.length; digit++) {
-            shape.reset();
-            float center = digit == 1 ? 56f : 28f;
-            for (int i = 0; i < STROKES.length; i++) {
-                if ((SEGMENTS[digit] & (1 << i)) == 0) continue;
-                float[] stroke = STROKES[i];
-                shape.moveTo((stroke[0] - center) * .94f, stroke[1] - 62f);
-                shape.lineTo((stroke[2] - center) * .94f, stroke[3] - 62f);
-            }
-            fillDigit(glyphs[digit], shape, new Random(1925L), CLOCK_STROKE);
+            String text = String.valueOf(digit);
+            ink.setTextSize(160);
+            ink.getTextBounds(text, 0, 1, bounds);
+            float scale = Math.min(83f / bounds.width(), 131f / bounds.height());
+            mask.eraseColor(0);
+            raster.save();
+            raster.translate(width / 2f, height / 2f);
+            raster.scale(scale, scale);
+            raster.drawText(text, -bounds.exactCenterX(), -bounds.exactCenterY(), ink);
+            raster.restore();
+            mask.getPixels(pixels, 0, width, 0, 0, width, height);
+            sampleGlyph(pixels, width, height, glyphs[digit]);
         }
+        mask.recycle();
         return glyphs;
+    }
+
+    private static void sampleGlyph(int[] pixels, int width, int height, float[] points) {
+        int[] candidates = new int[pixels.length / 9];
+        int count = 0;
+        for (int y = 1; y < height; y += 3) {
+            for (int x = 1; x < width; x += 3) {
+                int index = y * width + x;
+                if ((pixels[index] >>> 24) > 160) candidates[count++] = index;
+            }
+        }
+        boolean[] chosen = new boolean[count];
+        int[] distance = new int[count];
+        java.util.Arrays.fill(distance, Integer.MAX_VALUE);
+        // Cover the entire glyph before adding nearby points, keeping counters open.
+        int next = count / 2;
+        int needed = Math.min(count, points.length / 2);
+        for (int point = 0; point < needed; point++) {
+            chosen[next] = true;
+            int selected = candidates[next];
+            int bestDistance = -1;
+            for (int i = 0; i < count; i++) {
+                if (chosen[i]) continue;
+                int dx = candidates[i] % width - selected % width;
+                int dy = candidates[i] / width - selected / width;
+                distance[i] = Math.min(distance[i], dx * dx + dy * dy);
+                if (distance[i] > bestDistance) {
+                    next = i;
+                    bestDistance = distance[i];
+                }
+            }
+        }
+        int offset = 0;
+        for (int i = 0; i < count; i++) {
+            if (!chosen[i]) continue;
+            points[offset++] = candidates[i] % width - width / 2f;
+            points[offset++] = candidates[i] / width - height / 2f;
+        }
+        for (int i = offset; i < points.length && offset > 0; i++) points[i] = points[i % offset];
     }
 
     private static float transition(long at, long now) {
@@ -262,8 +308,8 @@ final class CrystalTreeFace implements ClockFace {
                 baseX = clockFrom[coordinate] + (clockTo[coordinate] - clockFrom[coordinate]) * mix;
                 baseY = clockFrom[coordinate + 1] + (clockTo[coordinate + 1] - clockFrom[coordinate + 1]) * mix;
                 // A slight depth offset reveals the sides even with the clock facing forward.
-                baseX += baseZ * .38f;
-                baseY -= baseZ * .20f;
+                baseX += baseZ * .18f;
+                baseY -= baseZ * .12f;
                 slotX = width * (slot % 2 == 0 ? -.08f : .08f) / zoom;
                 slotY = height * (slot < 2 ? -.175f : .175f) / zoom;
                 slotX *= 1f - spread;
@@ -282,11 +328,11 @@ final class CrystalTreeFace implements ClockFace {
             float size = point.size * (1f + (perspective - 1f) * sceneWeight);
             float clockWeight = clock ? (1f - spread) * sceneWeight : 0f;
             boolean front = baseZ >= 0;
-            size *= 1f + .16f * clockWeight;
+            size += (2.75f - size) * clockWeight;
             paint.setColor(point.color);
-            paint.setAlpha((int) (38 - 11 * clockWeight));
+            paint.setAlpha((int) (38 - 21 * clockWeight));
             canvas.drawCircle(x, y, size * 2.35f, paint);
-            paint.setAlpha((int) (160 + 78 * perspective / 1.3f - (front ? 0f : 48f * clockWeight)));
+            paint.setAlpha((int) (160 + 78 * perspective / 1.3f - (front ? 0f : 31f * clockWeight)));
             canvas.drawCircle(x, y, size, paint);
         }
         if (!clock) {
