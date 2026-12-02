@@ -49,6 +49,9 @@ def hide(obj):
 for obj in bpy.data.objects:
     if obj.name.startswith(("Planet_Grass_Tufts", "Road_Center_Dashes")):
         hide(obj)
+distant_road = bpy.data.objects.get("Snake_Way_End")
+if distant_road is not None:
+    bpy.data.objects.remove(distant_road, do_unlink=True)
 grass = bpy.data.materials["Mat_Planet_Grass"]
 shader = principled(grass)
 for kind in ("Base Color", "Normal"):
@@ -175,12 +178,13 @@ scene.cycles.samples = 5
 scene.cycles.max_bounces = 4
 scene.cycles.use_denoising = True
 scene.render.use_persistent_data = True
-scene.render.resolution_x, scene.render.resolution_y = 640, 480
+scene.render.resolution_x, scene.render.resolution_y = 432, 324
 scene.render.resolution_percentage = 100
 scene.render.threads_mode = "FIXED"
 scene.render.threads = 8
 scene.render.image_settings.file_format = "PNG"
-scene.render.image_settings.color_mode = "RGB"
+scene.render.image_settings.color_mode = "RGBA"
+scene.render.film_transparent = True
 scene.frame_set(1)
 bpy.ops.wm.save_as_mainfile(filepath=str(output.parent / "界王星-改版.blend"))
 for i in range(1, frames + 1):

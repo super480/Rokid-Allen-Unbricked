@@ -92,7 +92,7 @@ public final class FaceRegistry {
     }
 
     public static boolean isScene(String name) {
-        return supportsGestures(name) || PlanetVideoView.SCENE.equals(name);
+        return supportsGestures(name) || PlanetLoopView.SCENE.equals(name);
     }
 
     static boolean supportsGestures(String name) {

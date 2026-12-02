@@ -26,8 +26,7 @@ public class ClockActivity extends Activity {
 
     private final Handler handler = new Handler();
     private ClockView view;
-    private PlanetVideoView planet;
-    private FrameLayout content;
+    private PlanetLoopView planet;
     private boolean resumed;
     private BroadcastReceiver exitReceiver;
     private Runnable ticker;
@@ -44,15 +43,14 @@ public class ClockActivity extends Activity {
 
         FaceRegistry.init(this);
         view = new ClockView(this);
-        planet = new PlanetVideoView(this, new Runnable() {
+        planet = new PlanetLoopView(this, new Runnable() {
             @Override public void run() {
-                content.setBackgroundColor(android.graphics.Color.TRANSPARENT);
                 planet.setVisibility(View.GONE);
                 view.setVisibility(View.VISIBLE);
             }
         });
         planet.setVisibility(View.GONE);
-        content = new FrameLayout(this);
+        FrameLayout content = new FrameLayout(this);
         content.addView(view, new FrameLayout.LayoutParams(-1, -1));
         content.addView(planet, new FrameLayout.LayoutParams(-1, -1));
         setContentView(content);
@@ -109,8 +107,7 @@ public class ClockActivity extends Activity {
         if (closing) FactoryIdle.close(this);
         routedFace = face;
         view.setFace(face);
-        boolean showsPlanet = PlanetVideoView.SCENE.equals(face);
-        content.setBackgroundColor(showsPlanet ? android.graphics.Color.BLACK : android.graphics.Color.TRANSPARENT);
+        boolean showsPlanet = PlanetLoopView.SCENE.equals(face);
         view.setVisibility(showsPlanet ? View.GONE : View.VISIBLE);
         planet.setVisibility(showsPlanet ? View.VISIBLE : View.GONE);
         planet.setPlaying(showsPlanet && resumed);

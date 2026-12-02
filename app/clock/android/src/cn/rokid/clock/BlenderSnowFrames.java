@@ -16,14 +16,16 @@ import java.nio.ByteBuffer;
 
 /** Decodes only the latest requested angle on a single worker. */
 final class BlenderSnowFrames {
-    private static final String ASSET = "scenes/blender_first_snow.frames";
-    private static final int MAGIC = 0x534e5733;
+    private final String assetPath;
+    private final int magic;
+    private final int frameCount;
+    private final int projectionSize;
     private static final int MAX_IMAGE_BYTES = 256 * 1024;
 
     private final AssetManager assets;
     private final HandlerThread thread = new HandlerThread("BlenderSnowFrames");
     private final Handler handler;
-    private final long[] positions = new long[BlenderSnowFace.FRAME_COUNT + 1];
+    private final long[] positions;
     private FileInputStream input;
     private ByteBuffer data;
     private final BitmapFactory.Options options = new BitmapFactory.Options();
@@ -31,7 +33,7 @@ final class BlenderSnowFrames {
     private boolean busy;
     private boolean closed;
     private volatile boolean failed;
-    private final float[][] projection = new float[BlenderSnowFace.FRAME_COUNT][15];
+    private final float[][] projection;
     private volatile Frame frame;
 
     static final class Frame {
@@ -47,7 +49,17 @@ final class BlenderSnowFrames {
     }
 
     BlenderSnowFrames(AssetManager assets) {
+        this(assets, "scenes/blender_first_snow.frames", 0x534e5733, BlenderSnowFace.FRAME_COUNT, 15);
+    }
+
+    BlenderSnowFrames(AssetManager assets, String assetPath, int magic, int frameCount, int projectionSize) {
         this.assets = assets;
+        this.assetPath = assetPath;
+        this.magic = magic;
+        this.frameCount = frameCount;
+        this.projectionSize = projectionSize;
+        positions = new long[frameCount + 1];
+        projection = new float[frameCount][projectionSize];
         options.inPreferredConfig = Bitmap.Config.ARGB_8888;
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -80,10 +92,10 @@ final class BlenderSnowFrames {
                 long offset = positions[target];
                 while (data.hasRemaining()) {
                     int count = input.getChannel().read(data, offset + data.position());
-                    if (count <= 0) throw new IOException("Incomplete snow frame");
+                    if (count <= 0) throw new IOException("Incomplete standby frame");
                 }
                 Bitmap next = BitmapFactory.decodeByteArray(data.array(), 0, length, options);
-                if (next == null) throw new IOException("Invalid snow frame");
+                if (next == null) throw new IOException("Invalid standby frame");
                 synchronized (BlenderSnowFrames.this) {
                     if (closed) return;
                     frame = new Frame(target, next, projection[target]);
@@ -102,7 +114,7 @@ final class BlenderSnowFrames {
     };
 
     private void open() throws IOException {
-        AssetFileDescriptor asset = assets.openFd(ASSET);
+        AssetFileDescriptor asset = assets.openFd(assetPath);
         try {
             input = asset.createInputStream();
         } catch (IOException error) {
@@ -110,15 +122,14 @@ final class BlenderSnowFrames {
             throw error;
         }
         DataInputStream index = new DataInputStream(new BufferedInputStream(input));
-        int frameCount = BlenderSnowFace.FRAME_COUNT;
-        if (index.readInt() != MAGIC || index.readInt() != frameCount) {
-            throw new IOException("Invalid snow frame index");
+        if (index.readInt() != magic || index.readInt() != frameCount) {
+            throw new IOException("Invalid standby frame index");
         }
-        positions[0] = asset.getStartOffset() + 8L + frameCount * (4 + 15 * 4);
+        positions[0] = asset.getStartOffset() + 8L + frameCount * (4 + projectionSize * 4);
         int maxImageBytes = 0;
         for (int i = 0; i < frameCount; i++) {
             int length = index.readInt();
-            if (length <= 0 || length > MAX_IMAGE_BYTES) throw new IOException("Invalid snow frame size");
+            if (length <= 0 || length > MAX_IMAGE_BYTES) throw new IOException("Invalid standby frame size");
             positions[i + 1] = positions[i] + length;
             maxImageBytes = Math.max(maxImageBytes, length);
         }
@@ -126,7 +137,7 @@ final class BlenderSnowFrames {
             for (int i = 0; i < matrix.length; i++) matrix[i] = index.readFloat();
         }
         if (positions[frameCount] - asset.getStartOffset() != asset.getLength()) {
-            throw new IOException("Incomplete snow frame archive");
+            throw new IOException("Incomplete standby frame archive");
         }
         data = ByteBuffer.allocate(maxImageBytes);
     }
