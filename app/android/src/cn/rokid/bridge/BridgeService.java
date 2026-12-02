@@ -1,8 +1,11 @@
 package cn.rokid.bridge;
 
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -112,6 +115,38 @@ public final class BridgeService extends Service {
     private volatile int unmutedVolume = -1;
     /** Replaces the character overlay for the duration of one song. */
     private NowPlayingView nowPlaying = null;
+    /** Gesture record-shelf music browser overlay (sits above NowPlayingView). */
+    private VinylBrowserView vinylBrowser = null;
+    private final VinylSwipeDetector vinylSwipeDetector = new VinylSwipeDetector();
+    private VinylSessionCoordinator vinylCoordinator = null;
+    private JSONObject pendingVinylOpenPayload = null;
+    private BroadcastReceiver screenOffReceiver = null;
+    private final ExecutorService browserNetWorker = Executors.newSingleThreadExecutor();
+    private final GestureCamera.ForegroundConsumer vinylGestureConsumer =
+            new GestureCamera.ForegroundConsumer() {
+                @Override
+                public boolean isConsuming() {
+                    return isVinylBrowserOpen();
+                }
+
+                @Override
+                public boolean onGestureFrame(int cameraSession, String gesture,
+                                              float palmX, float palmY, long nowMs) {
+                    return vinylCoordinator != null
+                            && vinylCoordinator.onGestureFrame(gesture, palmX, palmY, nowMs);
+                }
+
+                @Override
+                public void onCameraStopped(int cameraSession, String reason) {
+                    if (vinylCoordinator != null) {
+                        vinylCoordinator.onCameraStopped(reason);
+                    }
+                }
+            };
+
+    private boolean isVinylBrowserOpen() {
+        return vinylCoordinator != null && vinylCoordinator.isOpen();
+    }
     /** General query-app card: opaque, drawn natively, always on top. */
     private MiniAppCardView miniCard = null;
     private String miniCardId = "";
@@ -122,6 +157,13 @@ public final class BridgeService extends Service {
     private PowerManager.WakeLock miniCardWakeLock = null;
     private static final long MIN_CARD_WAKE_MS = 2000L;
     private static final long MAX_CARD_WAKE_MS = 12000L;
+    private PowerManager.WakeLock vinylWakeLock = null;
+    private long vinylOpenedAtMs = 0L;
+    private long vinylBrowserToken = 0L;
+    private String prewarmedCoverTitle = "";
+    private static final long VINYL_WAKE_HOLD_MS = 300000L;
+    private static final long VINYL_WAKE_GRACE_MS = 1500L;
+    private static final int VINYL_CONFIRM_READ_TIMEOUT_MS = 30000;
     /** Roon is display-only: no MediaPlayer, audio leaves via its AirPlay zone. */
     private volatile boolean roonShowing = false;
     private volatile String roonCoverPath = "";
@@ -246,6 +288,32 @@ public final class BridgeService extends Service {
             }
         }, "rokid-poll").start();
 
+        vinylCoordinator = new VinylSessionCoordinator(
+                vinylSwipeDetector, createVinylHostAdapter());
+
+        screenOffReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (Intent.ACTION_SCREEN_OFF.equals(intent != null ? intent.getAction() : null)) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (vinylCoordinator != null && vinylCoordinator.isOpen()) {
+                                log("music_browser", "screen off: closing browser cleanly");
+                                vinylCoordinator.onBackgrounded();
+                            }
+                        }
+                    });
+                }
+            }
+        };
+        try {
+            registerReceiver(screenOffReceiver, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+        } catch (Exception error) {
+            log("error", "screenOffReceiver: " + error);
+            screenOffReceiver = null;
+        }
+
         // Cards come and go without asking the bridge: watch the foreground
         // so the character never covers a factory card's own UI.
         main.post(cardWatcher);
@@ -335,6 +403,47 @@ public final class BridgeService extends Service {
                             log("miniapp", "snapshot written");
                         } catch (Exception error) {
                             log("error", "miniapp snapshot: " + error);
+                        } finally {
+                            if (out != null) {
+                                try {
+                                    out.close();
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            bitmap.recycle();
+                        }
+                    }
+                });
+            }
+            if ("music_browser".equals(action)) {
+                final String raw = intent.getStringExtra("payload");
+                if (raw != null) main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            handleMusicBrowser(new JSONObject(raw));
+                        } catch (Exception error) {
+                            log("error", "music_browser debug: " + error);
+                        }
+                    }
+                });
+            }
+            if ("music_browser_snapshot".equals(action)) {
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (vinylBrowser == null) return;
+                        android.graphics.Bitmap bitmap = vinylBrowser.snapshot();
+                        java.io.FileOutputStream out = null;
+                        try {
+                            out = openFileOutput("music_browser_snapshot.png",
+                                    MODE_PRIVATE);
+                            bitmap.compress(
+                                    android.graphics.Bitmap.CompressFormat.PNG,
+                                    100, out);
+                            log("music_browser", "snapshot written");
+                        } catch (Exception error) {
+                            log("error", "music_browser snapshot: " + error);
                         } finally {
                             if (out != null) {
                                 try {
@@ -452,11 +561,21 @@ public final class BridgeService extends Service {
             if (SpeechGate.stopsGesture(text)) {
                 main.post(new Runnable() {
                     @Override public void run() {
-                        if (gestureActive()) gestureCamera.stop();
+                        if (vinylCoordinator != null) {
+                            vinylCoordinator.onGestureStopCommand();
+                        } else if (gestureActive()) {
+                            gestureCamera.stop();
+                        }
                     }
                 });
+                return;
             }
-            return;
+            boolean browserOpen = isVinylBrowserOpen();
+            boolean allowForward = SpeechGate.isMusicBrowserTurn(text, browserOpen)
+                    || (browserOpen && SpeechGate.isMusicControlOrVolume(text));
+            if (!allowForward) {
+                return;
+            }
         }
         JSONObject event = obj("type", "asr_final");
         // Whether the factory owns this turn. The host needs it to decide
@@ -511,9 +630,18 @@ public final class BridgeService extends Service {
         while (alive) {
             if (enabled && !base.isEmpty() && !token.isEmpty()) {
                 try {
+                    StringBuilder pollPath = new StringBuilder("/api/commands?after=");
+                    pollPath.append(cursor < 0 ? "latest" : String.valueOf(cursor));
+                    pollPath.append("&gesture_active=").append(gestureActive() ? "1" : "0");
+                    VinylSessionCoordinator coord = vinylCoordinator;
+                    boolean browserUp = coord != null && coord.isOpen();
+                    pollPath.append("&browser_active=").append(browserUp ? "1" : "0");
+                    if (browserUp) {
+                        pollPath.append("&browser_session=").append(coord.getSessionId());
+                        pollPath.append("&browser_generation=").append(coord.getGeneration());
+                    }
                     JSONObject response = new JSONObject(request("GET",
-                            "/api/commands?after=" + (cursor < 0 ? "latest" : String.valueOf(cursor))
-                                    + "&gesture_active=" + (gestureActive() ? "1" : "0"),
+                            pollPath.toString(),
                             null));
                     String server = response.optString("server_instance_id");
                     if (!bootId.isEmpty() && !server.isEmpty() && !bootId.equals(server)) {
@@ -623,23 +751,15 @@ public final class BridgeService extends Service {
         if ("resume_audio".equals(type)) resumeAudio();
         if ("set_volume".equals(type)) applyVolume(command);
         if ("roon_now".equals(type)) showRoonNowPlaying(command);
+        if ("music_browser".equals(type)) handleMusicBrowser(command);
         if ("miniapp_card".equals(type)) handleMiniAppCard(command);
         if ("gesture_camera".equals(type)) {
             if ("start".equals(command.optString("action"))) {
                 double age = System.currentTimeMillis() / 1000.0 - command.optDouble("timestamp", 0);
                 if (age > 10) return;
-                if (gestureCamera == null) {
-                    gestureCamera = new GestureCamera(this, main, new GestureCamera.Speaker() {
-                        @Override public void speak(String text) { BridgeService.this.speak(text); }
-                        @Override public void activeChanged(boolean active) {
-                            if (speechGuard != null) speechGuard.gestureMode(active);
-                            JSONObject event = obj("type", "gesture_camera_state");
-                            try { event.put("active", active); } catch (Exception ignored) {}
-                            post(event);
-                        }
-                    });
-                }
-                gestureCamera.start(base, token, command.optBoolean("continuous", true));
+                ensureGestureCamera().start(base, token, command.optBoolean("continuous", true));
+            } else if (vinylCoordinator != null && vinylCoordinator.isOpen()) {
+                vinylCoordinator.onGestureStopCommand();
             } else if (gestureCamera != null) {
                 gestureCamera.stop();
             }
@@ -694,7 +814,13 @@ public final class BridgeService extends Service {
         log("audio", "start title=" + title + " lyrics=" + times.length);
         // The now-playing screen goes up immediately, with the artwork
         // filled in once its download finishes.
+        boolean keepPrewarmed = !prewarmedCoverTitle.isEmpty()
+                && prewarmedCoverTitle.equals(title);
         showNowPlaying(title, artist, times, lines);
+        if (!keepPrewarmed && nowPlaying != null) {
+            nowPlaying.setCover(null);
+        }
+        prewarmedCoverTitle = "";
         worker.execute(new Runnable() {
             public void run() {
                 final File target = new File(getCacheDir(),
@@ -805,6 +931,7 @@ public final class BridgeService extends Service {
                                 android.graphics.PixelFormat.TRANSLUCENT);
                 params.setTitle("RokidBridgeNowPlaying");
                 windows.addView(nowPlaying, params);
+                bringVinylBrowserToFront();
                 bringMiniCardToFront();
             } catch (Exception error) {
                 nowPlaying = null;
@@ -939,6 +1066,457 @@ public final class BridgeService extends Service {
         nowPlaying = null;
         showAvatar();
         log("audio", "character overlay restored");
+    }
+
+    private GestureCamera ensureGestureCamera() {
+        if (gestureCamera == null) {
+            gestureCamera = new GestureCamera(this, main, new GestureCamera.Speaker() {
+                @Override public void speak(String text) { BridgeService.this.speak(text); }
+                @Override public void activeChanged(boolean active) {
+                    if (speechGuard != null) speechGuard.gestureMode(active);
+                    JSONObject event = obj("type", "gesture_camera_state");
+                    try { event.put("active", active); } catch (Exception ignored) {}
+                    post(event);
+                }
+            });
+        }
+        return gestureCamera;
+    }
+
+    private VinylSessionCoordinator.HostAdapter createVinylHostAdapter() {
+        return new VinylSessionCoordinator.HostAdapter() {
+            @Override
+            public void showBrowserOverlay(String sessionId, long generation) {
+                if (pendingVinylOpenPayload != null) {
+                    showVinylBrowser(pendingVinylOpenPayload);
+                }
+            }
+
+            @Override
+            public void hideBrowserOverlay() {
+                hideVinylBrowser();
+            }
+
+            @Override
+            public boolean setBrowserDriveVelocity(float tracksPerSec) {
+                return vinylBrowser != null && vinylBrowser.setDriveVelocity(tracksPerSec);
+            }
+
+            @Override
+            public boolean scrubBrowser(float deltaTracks) {
+                return vinylBrowser != null && vinylBrowser.scrubBy(deltaTracks);
+            }
+
+            @Override
+            public boolean snapBrowserToNearest() {
+                return vinylBrowser != null && vinylBrowser.snapToNearest();
+            }
+
+            @Override
+            public boolean stepBrowser(int delta) {
+                return vinylBrowser != null && vinylBrowser.step(delta);
+            }
+
+            @Override
+            public void setHoldProgress(float progress) {
+                if (vinylBrowser != null) vinylBrowser.setHoldProgress(progress);
+            }
+
+            @Override
+            public void setStatusBanner(String message) {
+                if (vinylBrowser != null) vinylBrowser.setStatusBanner(message);
+            }
+
+            @Override
+            public boolean isBrowserAnimating() {
+                return vinylBrowser != null && vinylBrowser.isAnimating();
+            }
+
+            @Override
+            public void registerSettledCallback(Runnable callback) {
+                if (vinylBrowser != null) {
+                    vinylBrowser.setOnSettledListener(callback);
+                } else if (callback != null) {
+                    callback.run();
+                }
+            }
+
+            @Override
+            public VinylSessionCoordinator.FocusedTrack getFocusedTrack() {
+                if (vinylBrowser == null) return null;
+                VinylBrowserView.TrackSlot slot = vinylBrowser.getCurrentTrack();
+                if (slot == null) return null;
+                return new VinylSessionCoordinator.FocusedTrack(
+                        slot.index, slot.trackKey, slot.name);
+            }
+
+            @Override
+            public void beginConfirmMorph(VinylSessionCoordinator.FocusedTrack focused) {
+                if (vinylBrowser == null || focused == null) return;
+                vinylBrowser.startMorphToNowPlaying(
+                        focused.index, focused.trackKey, focused.name);
+            }
+
+            @Override
+            public void cancelConfirmMorph() {
+                prewarmedCoverTitle = "";
+                if (vinylBrowser != null) {
+                    vinylBrowser.cancelMorph();
+                }
+            }
+
+            @Override
+            public void completeConfirmMorphAndHide(VinylSessionCoordinator.FocusedTrack focused) {
+                if (vinylBrowser == null) {
+                    hideVinylBrowser();
+                    return;
+                }
+                prewarmNowPlayingFromBrowser(focused);
+                final long closeToken = vinylBrowserToken;
+                vinylBrowser.completeMorphAndCrossfade(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (vinylBrowserToken == closeToken) {
+                            hideVinylBrowser();
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public boolean isCameraActive() {
+                return gestureActive();
+            }
+
+            @Override
+            public boolean hasExternalBackgroundScene() {
+                GestureCamera cam = gestureCamera;
+                return cam != null && cam.hasBackgroundSceneSession();
+            }
+
+            @Override
+            public void attachToActiveCamera() {
+                if (gestureCamera != null) {
+                    gestureCamera.attachForegroundConsumer(vinylGestureConsumer);
+                }
+            }
+
+            @Override
+            public boolean startCameraForForeground() {
+                if (base.isEmpty() || token.isEmpty()) return false;
+                return ensureGestureCamera().startForForeground(base, token, vinylGestureConsumer);
+            }
+
+            @Override
+            public void detachCamera(boolean resumeBackgroundScene) {
+                if (gestureCamera != null) {
+                    gestureCamera.detachForegroundConsumer(resumeBackgroundScene);
+                }
+            }
+
+            @Override
+            public void stopCamera() {
+                if (gestureCamera != null) {
+                    gestureCamera.stop();
+                }
+            }
+
+            @Override
+            public void setSpeechGateBrowserOpen(boolean open) {
+                if (speechGuard != null) speechGuard.musicBrowserOpen(open);
+            }
+
+            @Override
+            public void reportBrowserState(boolean active, String sessionId, long generation,
+                                           int index, String trackKey) {
+                JSONObject event = obj("type", "music_browser_state");
+                try {
+                    event.put("active", active);
+                    event.put("session_id", sessionId == null ? "" : sessionId);
+                    event.put("generation", generation);
+                    if (index >= 0) event.put("current_index", index);
+                    if (trackKey != null && !trackKey.isEmpty()) event.put("track_key", trackKey);
+                } catch (Exception ignored) {
+                }
+                post(event);
+            }
+
+            @Override
+            public void submitConfirm(final String sessionId, final long generation,
+                                      final String trackKey, final String confirmId,
+                                      final String source) {
+                if (!enabled || base.isEmpty() || token.isEmpty()) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (vinylCoordinator != null) {
+                                vinylCoordinator.onConfirmResult(sessionId, generation, confirmId, null);
+                            }
+                        }
+                    });
+                    return;
+                }
+                browserNetWorker.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        VinylSessionCoordinator.ConfirmOutcome parsed = null;
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("session_id", sessionId);
+                            req.put("generation", generation);
+                            req.put("track_key", trackKey);
+                            req.put("confirm_id", confirmId);
+                            req.put("source", source);
+                            req.put("emit_close", true);
+                            JSONObject resp = new JSONObject(
+                                    request("POST", "/api/music/browser/confirm",
+                                            req.toString(), VINYL_CONFIRM_READ_TIMEOUT_MS));
+                            parsed = new VinylSessionCoordinator.ConfirmOutcome(
+                                    resp.optBoolean("ok", false),
+                                    resp.optBoolean("duplicate", false),
+                                    resp.optBoolean("stale", false),
+                                    resp.optBoolean("close_browser", false),
+                                    resp.optString("title", ""),
+                                    resp.optString("hint", resp.optString("error", "")));
+                        } catch (Exception error) {
+                            log("error", "music_browser confirm: " + error.getClass().getSimpleName());
+                        }
+                        final VinylSessionCoordinator.ConfirmOutcome outcome = parsed;
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (vinylCoordinator != null) {
+                                    vinylCoordinator.onConfirmResult(
+                                            sessionId, generation, confirmId, outcome);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        };
+    }
+
+    /**
+     * Gesture record-shelf browser overlay. Sits above NowPlayingView without
+     * interrupting active audio playback; closing it reveals whatever is under it.
+     */
+    private void handleMusicBrowser(JSONObject command) {
+        if (vinylCoordinator == null) {
+            vinylCoordinator = new VinylSessionCoordinator(
+                    vinylSwipeDetector, createVinylHostAdapter());
+        }
+        String action = command.optString("action", "");
+        String sid = command.optString("session_id", "");
+        long gen = command.optLong("generation", 0L);
+
+        if ("close".equals(action)) {
+            String reason = command.optString("reason", "");
+            if ("gesture_stop".equals(reason)) {
+                vinylCoordinator.onGestureStopCommand();
+            } else if ("confirmed".equals(reason)) {
+                // If HTTP confirm already closed the coordinator and started the morph crossfade,
+                // let the morph animation finish smoothly instead of cutting it off abruptly.
+                // Regardless of entry path, confirmed playback ALWAYS stops and releases the camera.
+                if (vinylCoordinator.isOpen()) {
+                    vinylCoordinator.onClose(sid, gen, false);
+                } else if (gestureCamera != null && gestureCamera.active()) {
+                    gestureCamera.detachForegroundConsumer(false);
+                    gestureCamera.stop();
+                }
+            } else {
+                boolean restoreScene = command.optBoolean("restore_scene", true);
+                vinylCoordinator.onClose(sid, gen, restoreScene);
+            }
+            return;
+        }
+        if ("open".equals(action)) {
+            pendingVinylOpenPayload = command;
+            boolean startGesture = command.optBoolean("start_gesture", true);
+            vinylCoordinator.onOpen(sid, gen, startGesture);
+            return;
+        }
+        if ("confirm".equals(action)) {
+            vinylCoordinator.requestConfirm(
+                    sid, gen,
+                    command.optString("confirm_id", ""),
+                    command.optString("source", "voice"));
+            return;
+        }
+        if ("set_mirror_x".equals(action)) {
+            vinylSwipeDetector.setMirrorX(command.optBoolean("mirror_x", VinylSwipeDetector.DEFAULT_MIRROR_X));
+            log("music_browser", "mirrorX=" + vinylSwipeDetector.isMirrorX());
+            return;
+        }
+        if ("perf_stats".equals(action)) {
+            if (vinylBrowser != null) {
+                log("music_browser_perf", vinylBrowser.getPerfStatsJson());
+            }
+            return;
+        }
+        if ("reset_perf".equals(action)) {
+            if (vinylBrowser != null) {
+                vinylBrowser.resetPerfStats();
+            }
+            return;
+        }
+        if ("demo_morph".equals(action)) {
+            if (vinylBrowser != null) {
+                vinylBrowser.setMorphPreviewProgress(
+                        (float) command.optDouble("progress", 0.0));
+            }
+            return;
+        }
+        if ("gesture_frame".equals(action)) {
+            if (vinylCoordinator.isOpen()) {
+                String g = command.optString("gesture", "no_hand");
+                float px = command.isNull("palm_x")
+                        ? Float.NaN : (float) command.optDouble("palm_x", Double.NaN);
+                float py = command.isNull("palm_y")
+                        ? Float.NaN : (float) command.optDouble("palm_y", Double.NaN);
+                long ts = command.optLong("ts", android.os.SystemClock.uptimeMillis());
+                vinylCoordinator.onGestureFrame(g, px, py, ts);
+            }
+            return;
+        }
+        if (!vinylCoordinator.isOpen() || vinylBrowser == null) return;
+        if (!sid.isEmpty() && !sid.equals(vinylCoordinator.getSessionId())) return;
+        if (gen > 0L && vinylCoordinator.getGeneration() > 0L
+                && gen != vinylCoordinator.getGeneration()) return;
+        if ("drive".equals(action)) {
+            vinylBrowser.setDriveVelocity((float) command.optDouble("velocity", 0.0));
+            return;
+        }
+        if ("scrub".equals(action)) {
+            vinylBrowser.scrubBy((float) command.optDouble("delta", 0.0));
+            return;
+        }
+        if ("snap".equals(action)) {
+            vinylBrowser.snapToNearest();
+            return;
+        }
+        if ("step".equals(action)) {
+            vinylBrowser.applyWindowUpdate(command);
+            vinylBrowser.step(command.optInt("delta", 0));
+            return;
+        }
+        if ("seek".equals(action)) {
+            vinylBrowser.applyWindowUpdate(command);
+            vinylBrowser.flipTo(command.optInt("index", 0));
+        }
+    }
+
+    /**
+     * Pre-populate NowPlayingView underneath VinylBrowserView with the confirmed
+     * track's cached cover & headings before crossfading out, eliminating any flash
+     * of black, old artwork, or placeholder disc.
+     */
+    private void prewarmNowPlayingFromBrowser(VinylSessionCoordinator.FocusedTrack focused) {
+        if (vinylBrowser == null || focused == null) return;
+        VinylBrowserView.TrackSlot slot = vinylBrowser.getCurrentTrack();
+        String title = (slot != null && !slot.name.isEmpty()) ? slot.name : focused.name;
+        String artist = slot != null ? slot.artist : "";
+        Bitmap cached = vinylBrowser.getCachedCoverForTrack(focused.trackKey);
+        if (title == null || title.isEmpty()) return;
+        showNowPlaying(title, artist, new long[0], new String[0]);
+        if (nowPlaying != null) {
+            nowPlaying.setCover(cached);
+        }
+        prewarmedCoverTitle = title;
+    }
+
+    private void showVinylBrowser(JSONObject payload) {
+        try {
+            vinylBrowserToken++;
+            prewarmedCoverTitle = "";
+            vinylOpenedAtMs = android.os.SystemClock.uptimeMillis();
+            wakeScreenForVinylBrowser();
+            if (windows == null) {
+                windows = (android.view.WindowManager)
+                        getSystemService(WINDOW_SERVICE);
+            }
+            if (vinylBrowser == null) {
+                vinylBrowser = new VinylBrowserView(this);
+                android.view.WindowManager.LayoutParams params =
+                        new android.view.WindowManager.LayoutParams(
+                                -1, -1,
+                                android.view.WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY,
+                                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                        | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                        | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                        | android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                                        | android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                                android.graphics.PixelFormat.TRANSLUCENT);
+                params.setTitle("RokidBridgeVinylBrowser");
+                windows.addView(vinylBrowser, params);
+            }
+            vinylBrowser.configureHost(base, token);
+            vinylBrowser.openSession(payload);
+            bringVinylBrowserToFront();
+            bringMiniCardToFront();
+            log("music_browser", "opened session=" + vinylBrowser.getSessionId()
+                    + " total=" + vinylBrowser.getTotalCount());
+        } catch (Exception error) {
+            log("error", "music_browser open: " + error);
+            hideVinylBrowser();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void wakeScreenForVinylBrowser() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) return;
+            if (vinylWakeLock == null) {
+                vinylWakeLock = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "RokidBridge:VinylBrowser");
+                vinylWakeLock.setReferenceCounted(false);
+            }
+            if (!pm.isScreenOn() || !vinylWakeLock.isHeld()) {
+                vinylWakeLock.acquire(VINYL_WAKE_HOLD_MS);
+                log("music_browser", "screen wake acquired ms=" + VINYL_WAKE_HOLD_MS);
+            }
+        } catch (Exception error) {
+            log("error", "music_browser screen wake: " + error);
+        }
+    }
+
+    private void releaseVinylWakeLock() {
+        vinylOpenedAtMs = 0L;
+        try {
+            if (vinylWakeLock != null && vinylWakeLock.isHeld()) {
+                vinylWakeLock.release();
+                log("music_browser", "screen wake released");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void bringVinylBrowserToFront() {
+        if (vinylBrowser == null || windows == null) return;
+        try {
+            android.view.WindowManager.LayoutParams params =
+                    (android.view.WindowManager.LayoutParams)
+                            vinylBrowser.getLayoutParams();
+            windows.removeView(vinylBrowser);
+            windows.addView(vinylBrowser, params);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void hideVinylBrowser() {
+        vinylBrowserToken++;
+        releaseVinylWakeLock();
+        if (vinylBrowser == null) return;
+        vinylBrowser.stop();
+        try {
+            windows.removeView(vinylBrowser);
+        } catch (Exception ignored) {
+        }
+        vinylBrowser = null;
+        log("music_browser", "closed");
     }
 
     /**
@@ -1391,6 +1969,7 @@ public final class BridgeService extends Service {
                             android.graphics.PixelFormat.TRANSLUCENT);
             params.setTitle("RokidBridgeAvatar");
             windows.addView(overlay, params);
+            bringVinylBrowserToFront();
             bringMiniCardToFront();
         } catch (Exception error) {
             overlay = null;
@@ -1415,12 +1994,18 @@ public final class BridgeService extends Service {
     private final Runnable cardWatcher = new Runnable() {
         public void run() {
             if (!alive) return;
-            boolean up = isCardForeground();
+            String topPkg = topActivityPackage();
+            boolean up = isCardPackage(topPkg);
             if (up != cardForeground) {
                 cardForeground = up;
                 if (up) {
                     hideAvatar();
                     log("overlay", "card in front: character hidden");
+                    if (isVinylBrowserOpen()
+                            && !"com.rokid.app.r5ef240ab9f64416fa0c9c69efd8e347e".equals(topPkg)) {
+                        log("music_browser", "factory card in front: closing browser");
+                        vinylCoordinator.onBackgrounded();
+                    }
                 } else if (!isNativeAgent(uiAgent) && nowPlaying == null) {
                     showAvatar();
                     log("overlay", "card gone: character restored");
@@ -1428,26 +2013,46 @@ public final class BridgeService extends Service {
                     log("overlay", "card gone: character stays off");
                 }
             }
+            if (isVinylBrowserOpen() && !isScreenInteractive()
+                    && (android.os.SystemClock.uptimeMillis() - vinylOpenedAtMs > VINYL_WAKE_GRACE_MS)) {
+                log("music_browser", "screen not interactive: closing browser");
+                vinylCoordinator.onBackgrounded();
+            }
             main.postDelayed(this, 1000L);
         }
     };
 
-    private boolean isCardForeground() {
+    private String topActivityPackage() {
         try {
             android.app.ActivityManager manager = (android.app.ActivityManager)
                     getSystemService(ACTIVITY_SERVICE);
             java.util.List<android.app.ActivityManager.RunningTaskInfo> tasks =
                     manager.getRunningTasks(1);
-            if (tasks == null || tasks.isEmpty()) return false;
+            if (tasks == null || tasks.isEmpty()) return "";
             android.content.ComponentName top = tasks.get(0).topActivity;
-            if (top == null) return false;
-            for (String card : CARD_PACKAGES) {
-                if (card.equals(top.getPackageName())) return true;
-            }
+            return top == null || top.getPackageName() == null ? "" : top.getPackageName();
         } catch (Exception error) {
             log("error", "card watch: " + error);
+            return "";
+        }
+    }
+
+    private static boolean isCardPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        for (String card : CARD_PACKAGES) {
+            if (card.equals(pkg)) return true;
         }
         return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean isScreenInteractive() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm == null || pm.isScreenOn();
+        } catch (Exception ignored) {
+            return true;
+        }
     }
 
     /**
@@ -1589,9 +2194,13 @@ public final class BridgeService extends Service {
     }
 
     private String request(String method, String path, String body) throws Exception {
+        return request(method, path, body, 5000);
+    }
+
+    private String request(String method, String path, String body, int readTimeoutMs) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
         connection.setConnectTimeout(4000);
-        connection.setReadTimeout(5000);
+        connection.setReadTimeout(readTimeoutMs);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Authorization", "Bearer " + token);
         try {
@@ -1673,8 +2282,18 @@ public final class BridgeService extends Service {
 
     public void onDestroy() {
         alive = false;
+        if (screenOffReceiver != null) {
+            try {
+                unregisterReceiver(screenOffReceiver);
+            } catch (Exception ignored) {
+            }
+            screenOffReceiver = null;
+        }
+        if (vinylCoordinator != null) vinylCoordinator.onBackgrounded();
         if (gestureCamera != null) gestureCamera.close();
         stopAudio(false);
+        hideVinylBrowser();
+        releaseVinylWakeLock();
         hideMiniCard();
         releaseMiniCardWakeLock();
         hideAvatar();
@@ -1682,6 +2301,7 @@ public final class BridgeService extends Service {
         bus.close();
         tts.close();
         if (wakeWords != null) wakeWords.close();
+        browserNetWorker.shutdownNow();
         worker.shutdownNow();
         main.removeCallbacksAndMessages(null);
         super.onDestroy();

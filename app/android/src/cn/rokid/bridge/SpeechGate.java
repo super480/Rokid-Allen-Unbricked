@@ -42,9 +42,27 @@ final class SpeechGate {
     private static final Pattern VOLUME=Pattern.compile(
         "(音量|声音.*(大|小)|大声|小声|静音|取消静音|解除静音|恢复声音|打开声音"
         +"|调大|调小|调高|调低|大点声|小点声|大一点|小一点|调到|百分之)");
+    /** Gesture record-shelf browser commands; kept in step with intent.music_browser_intent. */
+    private static final Pattern BROWSER_OPEN=Pattern.compile(
+        "(打开手势选歌|开启手势选歌|启动手势选歌|进入手势选歌"
+        +"|打开隔空选歌|开启隔空选歌|进入隔空选歌|打开手势点歌|打开唱片架|打开选歌"
+        +"|手势选歌|手势选曲|手势点歌|隔空选歌|隔空翻唱片)");
+    private static final Pattern BROWSER_CONFIRM=Pattern.compile(
+        "(就这首吧|就这首歌|就听这首吧|就放这首吧|播放这首歌|确认播放|就是这首"
+        +"|就听这首|就放这首|播放这首|确认这首|选这首吧|就这首|放这首|听这首|播这首|选这首)");
+    private static final Pattern BROWSER_CLOSE=Pattern.compile(
+        "(退出手势选歌|关闭手势选歌|关掉手势选歌|退出隔空选歌|关闭隔空选歌"
+        +"|退出唱片架|关闭唱片架|退出选歌|关闭选歌|关掉选歌|结束选歌|取消选歌|不选歌了)");
+    private static final Pattern BROWSER_CLOSE_ACTIVE=Pattern.compile(
+        "(不选了|退出浏览|关闭浏览)");
+    private static final Pattern BROWSER_NEGATION=Pattern.compile(
+        "^(不要|别|不是|不用|不想).*");
     private volatile boolean bridgePlaying=false;
+    private volatile boolean musicBrowserOpen=false;
     /** The bridge's MediaPlayer has a clip on the screen (or loading one). */
     synchronized void bridgePlaying(boolean value){bridgePlaying=value;}
+    /** The gesture record-shelf browser overlay is currently visible. */
+    synchronized void musicBrowserOpen(boolean value){musicBrowserOpen=value;}
 
     /**
      * The factory's music skill has a canned "合作到期，请用蓝牙播放"
@@ -117,9 +135,39 @@ final class SpeechGate {
         if(raw==null)return "";
         return raw.replaceFirst("^(若琪|若弃|洛奇|罗琪)","").replaceAll("[\\s，。！？,.!?：:、]","").toLowerCase();
     }
+    static boolean looksAtMe(String raw) {
+        String text = normalise(raw);
+        return "看我".equals(text) || "看着我".equals(text) || "看看我".equals(text);
+    }
     static boolean stopsGesture(String raw) {
         String text = normalise(raw);
         return "别看了".equals(text) || "停止看我".equals(text);
+    }
+    static boolean isMusicBrowserTurn(String raw, boolean browserOpen) {
+        String text = normalise(raw);
+        if (text.isEmpty() || text.length() > 18 || QUESTION.matcher(text).matches()) {
+            return false;
+        }
+        if (browserOpen && (BROWSER_CLOSE.matcher(text).find()
+                || BROWSER_CLOSE_ACTIVE.matcher(text).find())) {
+            return true;
+        }
+        if (browserOpen && !BROWSER_NEGATION.matcher(text).matches()
+                && BROWSER_CONFIRM.matcher(text).find()) {
+            return true;
+        }
+        if (!BROWSER_NEGATION.matcher(text).matches()
+                && BROWSER_OPEN.matcher(text).find()) {
+            return true;
+        }
+        return BROWSER_CLOSE.matcher(text).find();
+    }
+    static boolean isMusicControlOrVolume(String raw) {
+        String text = normalise(raw);
+        if (text.isEmpty() || text.length() > 14 || QUESTION.matcher(text).matches()) {
+            return false;
+        }
+        return CONTROL.matcher(text).find() || VOLUME.matcher(text).find();
     }
     synchronized void selected(boolean value,long now){
         hostUntil=now+3000;
@@ -141,8 +189,15 @@ final class SpeechGate {
         if(text.isEmpty()||text.equals("null"))return;
         // Any music turn silences the factory's canned notice for a few
         // seconds, even when this turn was not taken by the host.
-        if(musicTurn(text) || "看我".equals(text) || "跳个舞".equals(text) || stopsGesture(text))
+        boolean browserTurn = isMusicBrowserTurn(text, musicBrowserOpen);
+        boolean lookAtMe = looksAtMe(text);
+        if(musicTurn(text) || browserTurn || lookAtMe || "跳个舞".equals(text) || stopsGesture(text))
             suppress(now,SUPPRESS_MILLIS);
+        // Gesture record-shelf commands (and "看我" while music is playing)
+        // belong to the host in every direct mode.
+        if(browserTurn || (bridgePlaying && lookAtMe)){
+            active=true;localUntil=now+2000;replyUntil=now+15000;return;
+        }
         // Our own MediaPlayer is running: a control word belongs to the
         // host, whichever direct mode is on. Take the turn before the
         // factory starts talking about a player that plays nothing.

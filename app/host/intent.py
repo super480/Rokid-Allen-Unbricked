@@ -452,6 +452,79 @@ def music_control(text):
     return ""
 
 
+# Gesture record-shelf browser intents. Keep phrases short and distinct so
+# questions ("手势选歌怎么用") still reach the assistant. Keep in step with
+# SpeechGate.java on the device.
+MUSIC_BROWSER_OPEN_WORDS = (
+    "打开手势选歌", "开启手势选歌", "启动手势选歌", "进入手势选歌",
+    "打开隔空选歌", "开启隔空选歌", "进入隔空选歌",
+    "打开手势点歌", "打开唱片架", "打开选歌",
+    "手势选歌", "手势选曲", "手势点歌", "隔空选歌", "隔空翻唱片",
+)
+MUSIC_BROWSER_CONFIRM_WORDS = (
+    "就这首吧", "就这首歌", "就听这首吧", "就放这首吧",
+    "播放这首歌", "确认播放", "就是这首", "就听这首",
+    "就放这首", "播放这首", "确认这首", "选这首吧",
+    "就这首", "放这首", "听这首", "播这首", "选这首",
+)
+MUSIC_BROWSER_CLOSE_WORDS = (
+    "退出手势选歌", "关闭手势选歌", "关掉手势选歌",
+    "退出隔空选歌", "关闭隔空选歌", "退出唱片架", "关闭唱片架",
+    "退出选歌", "关闭选歌", "关掉选歌", "结束选歌", "取消选歌", "不选歌了",
+)
+MUSIC_BROWSER_CLOSE_ACTIVE_WORDS = (
+    "不选了", "退出浏览", "关闭浏览",
+)
+_BROWSER_NEGATION = ("不要", "别", "不是", "不用", "不想")
+
+# Gesture camera activation / stop phrases; kept in step with SpeechGate.java.
+GESTURE_LOOK_WORDS = ("看我", "看着我", "看看我")
+GESTURE_STOP_WORDS = ("别看了", "停止看我")
+
+
+def gesture_look(text):
+    """True when the spoken sentence asks Rokid to look at the user's hand."""
+    return normalize(strip_wake_word(text)) in GESTURE_LOOK_WORDS
+
+
+def gesture_stop(text):
+    """True when the spoken sentence stops gesture camera recognition."""
+    return normalize(strip_wake_word(text)) in GESTURE_STOP_WORDS
+
+
+def music_browser_intent(text, browser_active=False):
+    """Return ``"open"``, ``"confirm"``, ``"close"``, or ``""``.
+
+    ``"confirm"`` and generic close phrases (like "不选了") only activate while
+    the foreground record-shelf browser is open, preventing accidental steals
+    during ordinary conversation or song requests.
+    """
+    value = normalize(strip_wake_word(text))
+    if not value or len(value) > 18:
+        return ""
+    if any(marker in value for marker in MUSIC_QUESTION_WORDS):
+        return ""
+
+    if browser_active:
+        for word in MUSIC_BROWSER_CLOSE_WORDS + MUSIC_BROWSER_CLOSE_ACTIVE_WORDS:
+            if value == word or (word in value and len(value) <= len(word) + 4):
+                return "close"
+        if not any(value.startswith(neg) for neg in _BROWSER_NEGATION):
+            for word in MUSIC_BROWSER_CONFIRM_WORDS:
+                if value == word or (word in value and len(value) <= len(word) + 4):
+                    return "confirm"
+
+    if not any(value.startswith(neg) for neg in _BROWSER_NEGATION):
+        for word in MUSIC_BROWSER_OPEN_WORDS:
+            if value == word or (word in value and len(value) <= len(word) + 4):
+                return "open"
+
+    for word in MUSIC_BROWSER_CLOSE_WORDS:
+        if value == word or (word in value and len(value) <= len(word) + 4):
+            return "close"
+    return ""
+
+
 def parse_intent(text):
     """Return ``(intent, argument)``.
 

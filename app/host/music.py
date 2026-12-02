@@ -25,6 +25,8 @@ hardware without making any noise.
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import io
 import json
 import math
@@ -102,6 +104,19 @@ TRANSCODE_BITRATE = 256000
 AFCONVERT = "/usr/bin/afconvert"
 MAX_ART_BYTES = 8 * 1024 * 1024
 
+# On-demand thumbnails for the 640x480 gesture record-shelf browser.
+# Sized slightly above the 212px resting front cover so Android 4.4 stays
+# crisp without pulling multi-megabyte full covers into its small heap.
+COVER_THUMB_SIZE = 256
+COVER_THUMB_MIN_SIZE = 64
+COVER_THUMB_MAX_SIZE = 384
+COVER_THUMB_QUALITY = 82
+COVER_CACHE_MAX_ITEMS = 96
+COVER_CACHE_MAX_BYTES = 8 * 1024 * 1024
+BROWSER_MAX_SESSIONS = 8
+BROWSER_DEFAULT_RADIUS = 4
+BROWSER_MAX_RADIUS = 12
+
 
 class MusicError(Exception):
     """A source could not produce playable audio. Message is user-facing."""
@@ -163,6 +178,87 @@ TRACK_PREFIX = re.compile(r"^\s*\d{1,3}\s*[.、_\-–—:：)）]\s*|^\s*\d{1,3}
 def _strip_track_prefix(value):
     text = str(value or "").strip()
     return TRACK_PREFIX.sub("", text, count=1).strip() or text
+
+
+_DISC_DIR_RE = re.compile(
+    r"^(?:(?:disc|disk|cd)\s*[-_#]?\s*\d+[a-z]?|[\u4e00-\u9fff]{1,4}cd\d*)$",
+    re.IGNORECASE,
+)
+_GENERIC_MUSIC_DIRS = {
+    "flac", "mp3", "wav", "ape", "dsd", "alac", "aac", "m4a", "ogg", "hi-res",
+    "hires", "lossless", "album", "albums", "ablums", "single", "singles",
+    "ep", "eps", "ost", "live", "compilation", "compilations", "music", "roon",
+    "songs", "tracks", "audio", "unknown", "misc", "other", "others",
+    "国语专辑", "粤语专辑", "英文专辑", "华语专辑", "单曲", "精选", "精选集",
+    "专辑", "合辑", "原声", "无损",
+}
+_LEADING_INDEX_DIR_RE = re.compile(r"^\s*\d{1,2}\s*[.、_\-]\s*")
+_YEAR_ALBUM_RE = re.compile(r"^(?:19|20)\d{2}\s*[-–—._]\s*(.+)$")
+
+
+def _clean_album_dir_name(raw_name: str, artist: str = "") -> str:
+    """Clean a folder name such as '张学友 - 2009 - REMIX & 罕见单曲' -> 'REMIX & 罕见单曲'."""
+    name = str(raw_name or "").strip()
+    if not name:
+        return ""
+    artist_norm = _strip_track_prefix(artist or "").strip().lower()
+    # Strip patterns like "Artist - 2009 - Album" or "Artist - Album"
+    parts = re.split(r"\s+[-–—]\s+", name)
+    if len(parts) >= 3:
+        first = _strip_track_prefix(parts[0]).strip().lower()
+        second = parts[1].strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", second):
+            rest = " - ".join(parts[2:]).strip()
+            if rest:
+                return rest
+        if artist_norm and (first == artist_norm or first in artist_norm or artist_norm in first):
+            rest = " - ".join(parts[1:]).strip()
+            m_yr = _YEAR_ALBUM_RE.match(rest)
+            return m_yr.group(1).strip() if m_yr else rest
+    elif len(parts) == 2:
+        left = parts[0].strip()
+        right = parts[1].strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", left) and right:
+            return right
+        left_norm = _strip_track_prefix(left).strip().lower()
+        if artist_norm and right and (
+                left_norm == artist_norm or left_norm in artist_norm or artist_norm in left_norm):
+            return right
+    m_yr = _YEAR_ALBUM_RE.match(name)
+    if m_yr:
+        return m_yr.group(1).strip()
+    return name
+
+
+def _guess_album_from_path(rel_path: str, artist: str = "") -> str:
+    """Infer a clean album name from a local track's relative path without disk I/O."""
+    raw = str(rel_path or "").strip()
+    if not raw:
+        return ""
+    dirs = [p.strip() for p in Path(raw).parts[:-1] if p and p.strip()]
+    if not dirs:
+        return ""
+    artist_norm = _strip_track_prefix(artist or "").strip().lower()
+    # Walk from innermost folder outward, skipping disc folders and generic buckets.
+    for folder in reversed(dirs):
+        if _DISC_DIR_RE.match(folder):
+            continue
+        stripped_idx = _LEADING_INDEX_DIR_RE.sub("", folder).strip()
+        lowered = stripped_idx.lower()
+        if lowered in _GENERIC_MUSIC_DIRS:
+            continue
+        if artist_norm and lowered == artist_norm:
+            continue
+        cleaned = _clean_album_dir_name(folder, artist)
+        if not cleaned:
+            continue
+        cleaned_low = _LEADING_INDEX_DIR_RE.sub("", cleaned).strip().lower()
+        if cleaned_low in _GENERIC_MUSIC_DIRS:
+            continue
+        if artist_norm and cleaned_low == artist_norm:
+            continue
+        return cleaned
+    return ""
 
 
 def _display_row(item):
@@ -906,6 +1002,24 @@ class LocalIndex:
             pool = rows
         return random.choice(pool) if pool else None
 
+    def snapshot(self, q=""):
+        """Stable in-memory copy of indexed tracks. Never triggers a scan."""
+        needle = str(q or "").strip().lower()
+        with self.lock:
+            rows = [dict(item) for item in self.entries]
+        if needle:
+            rows = [item for item in rows
+                    if needle in (str(item.get("name") or "") + " "
+                                  + str(item.get("artist") or "") + " "
+                                  + str(item.get("file") or "")).lower()]
+        rows.sort(key=lambda item: (
+            str(item.get("name") or "").lower(),
+            str(item.get("file") or "").lower(),
+            str(item.get("root") or "").lower(),
+            str(item.get("id") or ""),
+        ))
+        return rows
+
     def path_for(self, item):
         """Resolve an indexed track, never escaping a chosen folder."""
         allowed = [Path(str(value)).resolve()
@@ -944,6 +1058,10 @@ class MusicProvider:
         self.index = LocalIndex(self.settings, self.runtime_root)
         self.netease = NeteaseAuth(self.base, timeout=4)
         self.qqmusic = QQMusicAuth(self.base, timeout=4)
+        self.cover_cache = CoverThumbnailCache()
+        self._album_tag_lock = threading.Lock()
+        self._album_tag_cache = collections.OrderedDict()
+        self.browser = MusicBrowserManager(self)
 
     # -- the folder picker and the online accounts -------------------------
 
@@ -1129,15 +1247,18 @@ class MusicProvider:
         """The local path for streaming, without reading the file."""
         return self.index.path_for(item)
 
-    def read_tags(self, local_path):
+    def read_tags(self, local_path, include_album=False):
         """Read one local file's tags once. Never fatal: a broken tag must
         not stop the song. Callers may pass the result to metadata(),
         artwork() and lyrics() so the same 4 MB is not read three times.
         """
         try:
-            return embedded_metadata(local_path)
+            return embedded_metadata(local_path, include_album=include_album)
         except Exception:
-            return dict(EMPTY_METADATA)
+            out = dict(EMPTY_METADATA)
+            if include_album:
+                out["album"] = None
+            return out
 
     def metadata(self, item, local_path=None, tags=None):
         """What the now-playing screen calls this track.
@@ -1258,3 +1379,704 @@ class MusicProvider:
                           "Accept": "*/*"})
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read(8 * 1024 * 1024 + 1)
+
+    # -- gesture record-shelf browser & on-demand thumbnails ----------------
+
+    def browser_snapshot(self, include_builtin=True, q=""):
+        """Return a deterministic list of raw track items without scanning disk."""
+        q_clean = str(q or "").strip().lower()
+        items = []
+        if include_builtin:
+            items.extend(self._builtin(q_clean))
+        items.extend(self.index.snapshot(q_clean))
+        return items
+
+    def cover_thumbnail(self, item, size=COVER_THUMB_SIZE):
+        """Extract and resize one track's cover on demand, with bounded cache.
+
+        Strictly avoids audio preparation, transcoding, full-library scanning,
+        and lyric fetching. Built-in tracks have no cover art and never touch
+        the network. Returns ``(bytes, content_type)`` or ``None``.
+        """
+        if not isinstance(item, dict):
+            return None
+        target_size = max(COVER_THUMB_MIN_SIZE,
+                          min(COVER_THUMB_MAX_SIZE, int(size or COVER_THUMB_SIZE)))
+        kind = str(item.get("kind") or "")
+        if kind == "builtin":
+            return None
+
+        if kind == "local":
+            try:
+                local_path = self.index.path_for(item)
+                stat = local_path.stat()
+            except (MusicError, OSError):
+                return None
+            cache_key = ("local", str(local_path), stat.st_mtime_ns,
+                         stat.st_size, target_size)
+            found, cached = self.cover_cache.get(cache_key)
+            if found:
+                return cached
+            art = self._extract_local_cover_only(local_path, item=item)
+            result = (make_cover_thumbnail(art[0], art[1], target_size)
+                      if art else None)
+            self.cover_cache.put(cache_key, result)
+            return result
+
+        if kind == "online":
+            cover = str(item.get("cover") or "")
+            if not cover.startswith("https://"):
+                return None
+            cache_key = ("online", cover, target_size)
+            found, cached = self.cover_cache.get(cache_key)
+            if found:
+                return cached
+            try:
+                data = self._fetch_url(cover, timeout=6)
+            except Exception:
+                data = None
+            result = (make_cover_thumbnail(data, ".jpg", target_size)
+                      if data and len(data) <= MAX_ART_BYTES else None)
+            self.cover_cache.put(cache_key, result)
+            return result
+
+        return None
+
+    def cached_album_tag(self, item) -> str:
+        """Return previously-read embedded album tag from memory without disk I/O."""
+        if not isinstance(item, dict) or str(item.get("kind") or "") != "local":
+            return ""
+        key = (str(item.get("root") or ""), str(item.get("file") or ""))
+        with self._album_tag_lock:
+            val = self._album_tag_cache.get(key)
+            if val is not None:
+                self._album_tag_cache.move_to_end(key)
+            return val or ""
+
+    def _remember_album_tag(self, item, album: str) -> None:
+        if not isinstance(item, dict) or not album:
+            return
+        key = (str(item.get("root") or ""), str(item.get("file") or ""))
+        with self._album_tag_lock:
+            self._album_tag_cache[key] = str(album).strip()
+            self._album_tag_cache.move_to_end(key)
+            while len(self._album_tag_cache) > 512:
+                self._album_tag_cache.popitem(last=False)
+
+    def _extract_local_cover_only(self, local_path: Path, item=None):
+        """Read embedded cover or sibling cover file for a single track only."""
+        try:
+            tags = self.read_tags(local_path, include_album=True)
+            if item is not None and tags.get("album"):
+                self._remember_album_tag(item, tags["album"])
+            art = tags.get("art")
+            if art and len(art[0]) <= MAX_ART_BYTES:
+                return art
+            for name in COVER_NAMES:
+                sibling = local_path.parent / name
+                if (sibling.is_file()
+                        and sibling.stat().st_size <= MAX_ART_BYTES):
+                    return sibling.read_bytes(), sibling.suffix.lower()
+        except Exception:
+            pass
+        return None
+
+
+_COVER_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def make_cover_thumbnail(image_bytes: bytes, suffix: str = ".jpg",
+                         size: int = COVER_THUMB_SIZE):
+    """Resize/crop cover bytes into a compact square JPEG thumbnail.
+
+    Falls back to the original bytes (when small enough) if Pillow is
+    unavailable or the payload is a minimal synthetic test fixture.
+    """
+    if not image_bytes:
+        return None
+    target = max(COVER_THUMB_MIN_SIZE,
+                 min(COVER_THUMB_MAX_SIZE, int(size or COVER_THUMB_SIZE)))
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            if w != h:
+                img = img.crop((left, top, left + side, top + side))
+            if side > target:
+                resampling = getattr(Image, "Resampling", Image)
+                img = img.resize((target, target), resampling.LANCZOS)
+            if img.mode in ("RGBA", "LA") or (
+                    img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (16, 20, 32))
+                bg.paste(rgba, mask=rgba.split()[3])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=COVER_THUMB_QUALITY,
+                     optimize=True)
+            data = buf.getvalue()
+            if data:
+                return data, "image/jpeg"
+    except Exception:
+        pass
+    mime = _COVER_MIME.get(str(suffix or "").lower())
+    if mime and len(image_bytes) <= 512 * 1024:
+        return bytes(image_bytes), mime
+    return None
+
+
+class CoverThumbnailCache:
+    """Bounded in-memory LRU cache (with negative entries) for thumbnails."""
+
+    def __init__(self, max_items=COVER_CACHE_MAX_ITEMS,
+                 max_bytes=COVER_CACHE_MAX_BYTES):
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max(64 * 1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self._store = collections.OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key):
+        with self._lock:
+            if key not in self._store:
+                return False, None
+            value = self._store[key]
+            self._store.move_to_end(key)
+            return True, value
+
+    def put(self, key, value):
+        size = len(value[0]) if value is not None else 0
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            if key in self._store:
+                old = self._store.pop(key)
+                if old is not None:
+                    self._total_bytes -= len(old[0])
+            self._store[key] = value
+            self._total_bytes += size
+            while (len(self._store) > self.max_items
+                   or self._total_bytes > self.max_bytes):
+                _, evicted = self._store.popitem(last=False)
+                if evicted is not None:
+                    self._total_bytes -= len(evicted[0])
+
+    def clear(self):
+        with self._lock:
+            self._store.clear()
+            self._total_bytes = 0
+
+    def stats(self):
+        with self._lock:
+            return {"items": len(self._store), "bytes": self._total_bytes}
+
+
+def make_track_key(item: dict, disambiguator: int = 0) -> str:
+    """Stable, URL-safe key unique to the underlying track file/source.
+
+    Two tracks sharing the same title and artist in different folders or with
+    different file paths always produce distinct keys.
+    """
+    kind = str(item.get("kind") or "")
+    if kind == "local":
+        identity = ("local", str(item.get("root") or ""),
+                    str(item.get("file") or ""), str(item.get("id") or ""))
+    elif kind == "builtin":
+        identity = ("builtin", str(item.get("file") or ""),
+                    str(item.get("id") or ""))
+    else:
+        identity = (kind, str(item.get("id") or ""),
+                    str(item.get("url") or ""),
+                    str(item.get("file") or ""),
+                    str(item.get("name") or ""))
+    raw = "\x1f".join(identity)
+    if disambiguator:
+        raw += "\x1f#" + str(disambiguator)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return "trk_" + digest
+
+
+def _same_track_identity(candidate: dict, target: dict) -> bool:
+    if not isinstance(candidate, dict) or not isinstance(target, dict):
+        return False
+    c_kind = str(candidate.get("kind") or "")
+    t_kind = str(target.get("kind") or "")
+    if c_kind != t_kind or not c_kind:
+        return False
+    c_id = str(candidate.get("id") or "")
+    t_id = str(target.get("id") or "")
+    if c_id and t_id and c_id == t_id:
+        return True
+    if c_kind == "local":
+        c_file = str(candidate.get("file") or "")
+        t_file = str(target.get("file") or "")
+        if not c_file or c_file != t_file:
+            return False
+        c_root = str(candidate.get("root") or "")
+        t_root = str(target.get("root") or "")
+        if c_root and t_root:
+            try:
+                return Path(c_root).resolve() == Path(t_root).resolve()
+            except OSError:
+                return c_root == t_root
+        return c_root == t_root
+    if c_kind == "builtin":
+        return bool(candidate.get("file")) and (
+            candidate.get("file") == target.get("file"))
+    if c_kind == "online":
+        return bool(candidate.get("url")) and (
+            candidate.get("url") == target.get("url"))
+    return False
+
+
+class MusicBrowserSession:
+    """Frozen, deterministic browsing order with stable track_key -> item map."""
+
+    def __init__(self, session_id: str, raw_items, current_item=None,
+                 current_title: str = "", generation: int = 1,
+                 album_lookup=None):
+        self.session_id = str(session_id)
+        self.generation = int(generation)
+        self.created_at = time.time()
+        self.updated_at = self.created_at
+        self._lock = threading.RLock()
+        self._album_lookup = album_lookup
+        self.closed = False
+        self.confirm_in_flight = False
+        self.confirmed_track_key = ""
+        self._confirmed_results = {}
+
+        self._raw_items = []
+        self._view_items = []
+        self._key_to_index = {}
+        self._key_to_item = {}
+
+        for raw in raw_items or []:
+            item_copy = dict(raw)
+            disambig = 0
+            key = make_track_key(item_copy, disambig)
+            while key in self._key_to_item:
+                disambig += 1
+                key = make_track_key(item_copy, disambig)
+            idx = len(self._raw_items)
+            display = _display_row(item_copy)
+            kind = str(item_copy.get("kind") or "")
+            artist_text = str(display.get("artist") or "")
+            album_text = str(item_copy.get("album") or "").strip()
+            if not album_text and self._album_lookup is not None:
+                album_text = str(self._album_lookup(item_copy) or "").strip()
+            if not album_text and kind == "local":
+                album_text = _guess_album_from_path(
+                    item_copy.get("file") or "", artist_text)
+            view = {
+                "index": idx,
+                "track_key": key,
+                "kind": kind,
+                "name": str(display.get("name") or item_copy.get("file") or "未命名曲目"),
+                "artist": artist_text,
+                "album": album_text,
+                "cover_url": "/api/music/browser/cover/%s/%s" % (self.session_id, key),
+            }
+            self._raw_items.append(item_copy)
+            self._view_items.append(view)
+            self._key_to_index[key] = idx
+            self._key_to_item[key] = item_copy
+
+        self.total = len(self._raw_items)
+        self.matched_current = False
+        self.initial_index = self._locate_initial(current_item, current_title)
+        self.current_index = self.initial_index
+
+    def _enriched_view(self, idx: int) -> dict:
+        view = dict(self._view_items[idx])
+        if self._album_lookup is not None:
+            cached = str(self._album_lookup(self._raw_items[idx]) or "").strip()
+            if cached:
+                view["album"] = cached
+        return view
+
+    def _locate_initial(self, current_item, current_title: str) -> int:
+        if self.total == 0:
+            return -1
+        if isinstance(current_item, dict):
+            for idx, candidate in enumerate(self._raw_items):
+                if _same_track_identity(candidate, current_item):
+                    self.matched_current = True
+                    return idx
+        title = _strip_track_prefix(current_title or "").strip().lower()
+        if title:
+            matches = [idx for idx, view in enumerate(self._view_items)
+                       if view["name"].strip().lower() == title]
+            if len(matches) == 1:
+                self.matched_current = True
+                return matches[0]
+        return 0
+
+    def _clamp_index(self, value) -> int:
+        if self.total <= 0:
+            return -1
+        return max(0, min(self.total - 1, int(value)))
+
+    def window(self, center=None, radius=BROWSER_DEFAULT_RADIUS) -> dict:
+        with self._lock:
+            self.updated_at = time.time()
+            rad = max(0, min(BROWSER_MAX_RADIUS, int(
+                BROWSER_DEFAULT_RADIUS if radius is None else radius)))
+            if self.total <= 0:
+                return {
+                    "ok": True,
+                    "session_id": self.session_id,
+                    "generation": self.generation,
+                    "total": 0,
+                    "initial_index": -1,
+                    "current_index": -1,
+                    "matched_current": False,
+                    "center": -1,
+                    "radius": rad,
+                    "window_start": 0,
+                    "window_end": -1,
+                    "has_prev": False,
+                    "has_next": False,
+                    "items": [],
+                }
+            center_idx = (self.current_index if center is None
+                          else self._clamp_index(center))
+            start = max(0, center_idx - rad)
+            end = min(self.total - 1, center_idx + rad)
+            return {
+                "ok": True,
+                "session_id": self.session_id,
+                "generation": self.generation,
+                "total": self.total,
+                "initial_index": self.initial_index,
+                "current_index": self.current_index,
+                "matched_current": self.matched_current,
+                "center": center_idx,
+                "radius": rad,
+                "window_start": start,
+                "window_end": end,
+                "has_prev": start > 0,
+                "has_next": end < self.total - 1,
+                "items": [self._enriched_view(i)
+                          for i in range(start, end + 1)],
+            }
+
+    def page(self, offset=0, limit=PAGE_SIZE) -> dict:
+        with self._lock:
+            self.updated_at = time.time()
+            off = max(0, int(offset or 0))
+            lim = max(1, min(MAX_PAGE_SIZE, int(limit or PAGE_SIZE)))
+            slice_items = [self._enriched_view(i)
+                           for i in range(off, min(self.total, off + lim))]
+            return {
+                "ok": True,
+                "session_id": self.session_id,
+                "generation": self.generation,
+                "total": self.total,
+                "initial_index": self.initial_index,
+                "current_index": self.current_index,
+                "matched_current": self.matched_current,
+                "offset": off,
+                "limit": lim,
+                "has_more": off + len(slice_items) < self.total,
+                "items": slice_items,
+            }
+
+    def move(self, delta=None, index=None, radius=BROWSER_DEFAULT_RADIUS) -> dict:
+        with self._lock:
+            if self.total > 0:
+                if index is not None:
+                    self.current_index = self._clamp_index(index)
+                elif delta is not None:
+                    self.current_index = self._clamp_index(
+                        self.current_index + int(delta))
+            return self.window(center=self.current_index, radius=radius)
+
+    def sync_position(self, index=None, track_key: str = "") -> int:
+        with self._lock:
+            if self.total <= 0:
+                return -1
+            if track_key and str(track_key) in self._key_to_index:
+                self.current_index = self._key_to_index[str(track_key)]
+            elif index is not None:
+                self.current_index = self._clamp_index(index)
+            self.updated_at = time.time()
+            return self.current_index
+
+    def current_view(self):
+        with self._lock:
+            if self.total <= 0 or not (0 <= self.current_index < self.total):
+                return None
+            return dict(self._view_items[self.current_index])
+
+    def view_for(self, track_key=None):
+        with self._lock:
+            if track_key is None or str(track_key) == "":
+                return self.current_view()
+            idx = self._key_to_index.get(str(track_key), -1)
+            if idx < 0:
+                return None
+            return dict(self._view_items[idx])
+
+    def resolve_item(self, track_key=None):
+        with self._lock:
+            if track_key is None or str(track_key) == "":
+                if self.total <= 0 or not (0 <= self.current_index < self.total):
+                    return None
+                return dict(self._raw_items[self.current_index])
+            item = self._key_to_item.get(str(track_key))
+            return dict(item) if item is not None else None
+
+    def index_of(self, track_key: str) -> int:
+        with self._lock:
+            return self._key_to_index.get(str(track_key), -1)
+
+
+class MusicBrowserManager:
+    """Holds active and recent MusicBrowserSessions for one MusicProvider."""
+
+    def __init__(self, provider: MusicProvider,
+                 max_sessions: int = BROWSER_MAX_SESSIONS):
+        self.provider = provider
+        self.max_sessions = max(1, int(max_sessions))
+        self._lock = threading.RLock()
+        self._sessions = collections.OrderedDict()
+        self._closed_confirms = collections.OrderedDict()
+        self._active_id = ""
+        self._generation = 0
+
+    def open(self, current_item=None, current_title: str = "",
+             include_builtin: bool = True, q: str = "",
+             radius: int = BROWSER_DEFAULT_RADIUS,
+             reuse_active: bool = False) -> dict:
+        with self._lock:
+            if reuse_active and self._active_id and self._active_id in self._sessions:
+                existing = self._sessions[self._active_id]
+                if not existing.closed:
+                    payload = existing.window(radius=radius)
+                    payload["reused"] = True
+                    return payload
+        raw_items = self.provider.browser_snapshot(
+            include_builtin=include_builtin, q=q)
+        session_id = "mb_" + secrets.token_hex(6)
+        with self._lock:
+            if reuse_active and self._active_id and self._active_id in self._sessions:
+                existing = self._sessions[self._active_id]
+                if not existing.closed:
+                    payload = existing.window(radius=radius)
+                    payload["reused"] = True
+                    return payload
+            self._generation += 1
+            session = MusicBrowserSession(
+                session_id=session_id,
+                raw_items=raw_items,
+                current_item=current_item,
+                current_title=current_title,
+                generation=self._generation,
+                album_lookup=self.provider.cached_album_tag,
+            )
+            self._sessions[session_id] = session
+            self._sessions.move_to_end(session_id)
+            self._active_id = session_id
+            while len(self._sessions) > self.max_sessions:
+                evicted_id, evicted = self._sessions.popitem(last=False)
+                evicted.closed = True
+                if evicted_id == self._active_id:
+                    self._active_id = ""
+        payload = session.window(radius=radius)
+        payload["reused"] = False
+        return payload
+
+    def get(self, session_id: str = ""):
+        with self._lock:
+            sid = str(session_id or self._active_id or "")
+            if not sid or sid not in self._sessions:
+                return None
+            session = self._sessions[sid]
+            self._sessions.move_to_end(sid)
+            return session
+
+    def active_session(self):
+        with self._lock:
+            if not self._active_id:
+                return None
+            session = self._sessions.get(self._active_id)
+            if session is None or session.closed:
+                return None
+            return session
+
+    def active_session_id(self) -> str:
+        with self._lock:
+            return self._active_id
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def is_active(self, session_id: str = "") -> bool:
+        with self._lock:
+            if not self._active_id:
+                return False
+            session = self._sessions.get(self._active_id)
+            if session is None or session.closed:
+                return False
+            if session_id and str(session_id) != self._active_id:
+                return False
+            return True
+
+    def sync_position(self, session_id: str, index=None, track_key: str = "",
+                      generation=None) -> dict:
+        with self._lock:
+            sid = str(session_id or "")
+            if not sid or sid != self._active_id:
+                return {"ok": False, "stale": True, "error": "浏览会话已过期"}
+            session = self._sessions.get(sid)
+            if session is None or session.closed:
+                return {"ok": False, "stale": True, "error": "浏览会话已关闭"}
+            if generation is not None and int(generation) != session.generation:
+                return {"ok": False, "stale": True, "error": "浏览会话代数不匹配"}
+            cur = session.sync_position(index=index, track_key=track_key)
+            return {
+                "ok": True,
+                "session_id": sid,
+                "generation": session.generation,
+                "current_index": cur,
+            }
+
+    def begin_confirm(self, session_id: str = "", track_key: str = "",
+                      confirm_id: str = "", generation=None) -> dict:
+        """Validate active session & acquire idempotent confirmation slot."""
+        with self._lock:
+            cid = str(confirm_id or "").strip()
+            sid = str(session_id or self._active_id or "").strip()
+            # Idempotent hit even after session closed upon success
+            if cid and (sid, cid) in self._closed_confirms:
+                cached = dict(self._closed_confirms[(sid, cid)])
+                cached["duplicate"] = True
+                cached["queued"] = False
+                return {"status": "duplicate", "result": cached}
+            if not sid or sid != self._active_id:
+                return {"status": "stale", "error": "浏览会话已过期"}
+            session = self._sessions.get(sid)
+            if session is None or session.closed:
+                return {"status": "stale", "error": "浏览会话已关闭"}
+            if generation is not None and int(generation) != session.generation:
+                return {"status": "stale", "error": "浏览会话代数不匹配"}
+
+            with session._lock:
+                if cid and cid in session._confirmed_results:
+                    cached = dict(session._confirmed_results[cid])
+                    cached["duplicate"] = True
+                    cached["queued"] = False
+                    return {"status": "duplicate", "result": cached}
+                if session.confirm_in_flight or session.confirmed_track_key:
+                    return {
+                        "status": "duplicate",
+                        "result": {
+                            "ok": True,
+                            "duplicate": True,
+                            "queued": False,
+                            "session_id": sid,
+                            "generation": session.generation,
+                            "close_browser": bool(session.confirmed_track_key),
+                        },
+                    }
+                if session.total <= 0:
+                    return {
+                        "status": "empty",
+                        "session_id": sid,
+                        "generation": session.generation,
+                        "current_index": -1,
+                        "error": "本地曲库为空，暂无可播放曲目",
+                    }
+                key = str(track_key or "").strip()
+                view = session.view_for(key if key else None)
+                item = session.resolve_item(key if key else None)
+                if item is None or view is None:
+                    return {
+                        "status": "missing",
+                        "session_id": sid,
+                        "generation": session.generation,
+                        "current_index": session.current_index,
+                        "error": "曲目已过期或不存在",
+                    }
+                session.current_index = view["index"]
+                session.confirm_in_flight = True
+                return {
+                    "status": "ready",
+                    "session_id": sid,
+                    "generation": session.generation,
+                    "confirm_id": cid or ("cfm_" + secrets.token_hex(6)),
+                    "track_key": view["track_key"],
+                    "current_index": view["index"],
+                    "view": view,
+                    "item": item,
+                }
+
+    def finish_confirm(self, session_id: str, confirm_id: str, track_key: str,
+                       ok: bool, result: dict) -> None:
+        """Complete confirmation: close session on success, keep position on failure."""
+        with self._lock:
+            session = self._sessions.get(str(session_id or ""))
+            if ok:
+                stored = dict(result or {})
+                if confirm_id:
+                    self._closed_confirms[(str(session_id), str(confirm_id))] = stored
+                    self._closed_confirms.move_to_end((str(session_id), str(confirm_id)))
+                    while len(self._closed_confirms) > 64:
+                        self._closed_confirms.popitem(last=False)
+                if session is not None:
+                    with session._lock:
+                        session.confirm_in_flight = False
+                        session.confirmed_track_key = str(track_key or "")
+                        if confirm_id:
+                            session._confirmed_results[str(confirm_id)] = stored
+                        session.closed = True
+                    self._sessions.pop(str(session_id), None)
+                    if str(session_id) == self._active_id:
+                        self._active_id = ""
+            else:
+                if session is not None:
+                    with session._lock:
+                        session.confirm_in_flight = False
+
+    def close(self, session_id: str = "") -> bool:
+        with self._lock:
+            sid = str(session_id or self._active_id or "")
+            removed_session = self._sessions.pop(sid, None)
+            if removed_session is not None:
+                removed_session.closed = True
+                removed_session.confirm_in_flight = False
+            if sid == self._active_id:
+                self._active_id = ""
+            return removed_session is not None
+
+    def resolve_item(self, session_id: str = "", track_key: str = ""):
+        session = self.get(session_id)
+        if session is None:
+            return None
+        return session.resolve_item(track_key if track_key else None)
+
+    def cover_thumbnail(self, session_id: str, track_key: str,
+                        size: int = COVER_THUMB_SIZE):
+        session = self.get(session_id)
+        if session is None:
+            return None
+        item = session.resolve_item(track_key)
+        if item is None:
+            return None
+        return self.provider.cover_thumbnail(item, size=size)

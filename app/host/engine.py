@@ -216,6 +216,10 @@ class Engine:
         # A spoken song request needs the same, with local-first lookup.
         self.music_hook = None
         self.music_request_hook = None
+        self.music_browser_hook = None
+        self.device_browser_active_until = 0.
+        self.device_browser_session = ""
+        self.device_browser_generation = 0
         # Set by the HTTP layer: the Roon sidecar client. It decides whether
         # a spoken playback command drives our own MediaPlayer or the Roon
         # zone. None means Roon is not installed/authorised.
@@ -1919,12 +1923,91 @@ class Engine:
         with self.lock:
             return time.monotonic() < self.gesture_active_until
 
+    def sync_music_browser_state(self, active, session_id="", generation=0):
+        with self.lock:
+            if active:
+                self.device_browser_active_until = time.monotonic() + 5.0
+                if session_id:
+                    self.device_browser_session = str(session_id)
+                if generation:
+                    self.device_browser_generation = int(generation)
+            else:
+                self.device_browser_active_until = 0.
+                self.device_browser_session = ""
+                self.device_browser_generation = 0
+
+    def device_music_browser_active(self, session_id=""):
+        with self.lock:
+            if time.monotonic() >= self.device_browser_active_until:
+                return False
+            if session_id and self.device_browser_session:
+                return self.device_browser_session == str(session_id)
+            return True
+
+    def music_browser_active(self):
+        hook = self.music_browser_hook
+        if hook is not None:
+            try:
+                status = hook("status", {})
+                if status and status.get("active"):
+                    return True
+            except Exception:
+                pass
+        return self.device_music_browser_active()
+
+    def music_playback_active(self):
+        """True while the speaker's music player is actively playing (or paused on NowPlaying)."""
+        with self.lock:
+            return self.audio_state in ("playing", "paused", "loading")
+
+    def apply_music_browser(self, action, request_id="", extra=None):
+        hook = self.music_browser_hook
+        if hook is None:
+            return {"accepted": True, "intent": "music_browser",
+                    "action": action, "applied": False,
+                    "reason": "music browser not ready"}
+        payload = dict(extra or {})
+        payload["request_id"] = request_id
+        try:
+            outcome = hook(action, payload) or {}
+        except Exception as error:
+            self.log_transcript("system", "music",
+                                "手势选歌失败：" + str(error), request_id)
+            return {"accepted": True, "intent": "music_browser",
+                    "action": action, "applied": False,
+                    "reason": str(error)}
+        result = {"accepted": True, "intent": "music_browser",
+                  "action": action,
+                  "applied": bool(outcome.get("ok", True))}
+        result.update(outcome)
+        return result
+
     def handle_event(self, event):
         """Process one event from the device. Returns the HTTP response body."""
         kind = event.get("type", "asr_final")
         if kind == "gesture_camera_state":
             self.sync_gesture_active(event.get("active") is True)
             return {"accepted": True}
+        if kind == "music_browser_state":
+            active = event.get("active") is True
+            sid = str(event.get("session_id") or "")
+            try:
+                gen = int(event.get("generation") or 0)
+            except (TypeError, ValueError):
+                gen = 0
+            self.sync_music_browser_state(active, sid, gen)
+            if self.music_browser_hook is not None:
+                try:
+                    self.music_browser_hook("state", {
+                        "active": active,
+                        "session_id": sid,
+                        "generation": gen,
+                        "current_index": event.get("current_index"),
+                        "track_key": str(event.get("track_key") or ""),
+                    })
+                except Exception:
+                    pass
+            return {"accepted": True, "intent": "music_browser_state"}
         if kind in ("wake", "wake_word") and self.gesture_active():
             return {"accepted": True, "intent": "gesture_voice_paused"}
 
@@ -2065,9 +2148,23 @@ class Engine:
             return {"accepted": True, "intent": "factory_notice",
                     "duplicate": True}
 
-        gesture_stop = intent.normalize(intent.strip_wake_word(text)) in ("别看了", "停止看我")
-        if not typed and self.gesture_active() and not gesture_stop:
-            return {"accepted": True, "intent": "gesture_voice_paused"}
+        browser_active = self.music_browser_active()
+        browser_action = intent.music_browser_intent(
+            text, browser_active=browser_active)
+        gesture_stop = intent.gesture_stop(text)
+        gesture_look = intent.gesture_look(text)
+        look_opens_browser = (
+            not typed
+            and gesture_look
+            and not browser_active
+            and self.music_playback_active()
+            and self.music_browser_hook is not None
+        )
+        if (not typed and self.gesture_active() and not gesture_stop
+                and not browser_action and not look_opens_browser):
+            if not (browser_active and (intent.music_control(text)
+                                        or intent.music_volume(text))):
+                return {"accepted": True, "intent": "gesture_voice_paused"}
 
         # A custom wake word is spoken at the front of the recognised
         # sentence: "大肥鱼今天天气怎么样" both wakes the speaker and picks
@@ -2099,10 +2196,26 @@ class Engine:
                     return {"accepted": True, "intent": "duplicate", "duplicate": True}
                 self.last_utterance = (normalized, now)
 
-        if not typed and (normalized == "看我" or gesture_stop):
-            action = "stop" if gesture_stop else "start"
-            self.emit("gesture_camera", action=action, continuous=self.clock.gesture_continuous)
-            return {"accepted": True, "intent": "gesture_camera", "action": action}
+        gesture_stop = intent.gesture_stop(text)
+        gesture_look = intent.gesture_look(text)
+        if not typed and (gesture_look or gesture_stop):
+            if gesture_stop:
+                if self.music_browser_active():
+                    self.apply_music_browser("gesture_stop", request_id)
+                self.sync_gesture_active(False)
+                self.emit("gesture_camera", action="stop", continuous=self.clock.gesture_continuous)
+                return {"accepted": True, "intent": "gesture_camera", "action": "stop"}
+            if self.music_playback_active() and self.music_browser_hook is not None:
+                return self.apply_music_browser("open", request_id)
+            self.emit("gesture_camera", action="start", continuous=self.clock.gesture_continuous)
+            return {"accepted": True, "intent": "gesture_camera", "action": "start"}
+
+        # Re-evaluate browser intent after optional wake-word prefix stripping.
+        browser_active = self.music_browser_active()
+        browser_action = intent.music_browser_intent(
+            text, browser_active=browser_active)
+        if browser_action:
+            return self.apply_music_browser(browser_action, request_id)
 
         if not typed and normalized == "跳个舞":
             from video_play import control as control_video

@@ -31,6 +31,8 @@ final class FactorySpeechGuard {
     void direct(int mode){gate.direct(mode);}
     /** The bridge's own MediaPlayer is on screen; control words are ours. */
     void bridgePlaying(boolean value){gate.bridgePlaying(value);}
+    /** The gesture record-shelf browser overlay is currently visible. */
+    void musicBrowserOpen(boolean value){gate.musicBrowserOpen(value);}
     void gestureMode(boolean value){gestureMode=value;}
     /** Take the factory-skill rule the host sends down. */
     void rule(String regex){gate.rule(regex);}

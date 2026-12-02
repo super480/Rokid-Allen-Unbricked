@@ -247,17 +247,19 @@ def _names(values):
                 return found
         return None
     return {"title": pick("TITLE"),
-            "artist": pick("ARTIST", "ALBUMARTIST", "ALBUM ARTIST")}
+            "artist": pick("ARTIST", "ALBUMARTIST", "ALBUM ARTIST"),
+            "album": pick("ALBUM")}
 
 
 ID3_NAME_FRAMES = {"TIT2": "title", "TPE1": "artist",
-                   "TPE2": "album_artist",
-                   "TT2": "title", "TP1": "artist", "TP2": "album_artist"}
+                   "TPE2": "album_artist", "TALB": "album",
+                   "TT2": "title", "TP1": "artist", "TP2": "album_artist",
+                   "TAL": "album"}
 
 
 def id3_names(data):
-    """Title and performer from ID3v2 text frames (v2.2 / v2.3 / v2.4)."""
-    found = {"title": None, "artist": None, "album_artist": None}
+    """Title, performer and album from ID3v2 text frames (v2.2 / v2.3 / v2.4)."""
+    found = {"title": None, "artist": None, "album_artist": None, "album": None}
     for fid, body in id3_frames(data):
         key = next((ID3_NAME_FRAMES[name] for name in ID3_NAME_FRAMES
                     if fid.startswith(name)), None)
@@ -268,15 +270,17 @@ def id3_names(data):
         if value:
             found[key] = value
     return {"title": found["title"],
-            "artist": found["artist"] or found["album_artist"]}
+            "artist": found["artist"] or found["album_artist"],
+            "album": found["album"]}
 
 
 def id3v1_names(blob):
     """Fallback for old mp3s: the 128-byte TAG block at the very end."""
     tag = blob[-128:] if blob else b""
     if len(tag) != 128 or tag[:3] != b"TAG":
-        return {"title": None, "artist": None}
-    return {"title": _text(tag[3:33]), "artist": _text(tag[33:63])}
+        return {"title": None, "artist": None, "album": None}
+    return {"title": _text(tag[3:33]), "artist": _text(tag[33:63]),
+            "album": _text(tag[63:93])}
 
 
 def _be32(raw, pos):
@@ -352,6 +356,7 @@ def _from_comments(values):
 def flac_metadata(head):
     """Walk the FLAC metadata blocks at the head of the file."""
     result = dict(EMPTY_METADATA)
+    result["album"] = None
     if not head.startswith(b"fLaC"):
         return result
     pos = 4
@@ -371,7 +376,7 @@ def flac_metadata(head):
         elif kind == 4:
             found = _from_comments(vorbis_comments(body))
             for key, value in found.items():
-                if result[key] is None:
+                if result.get(key) is None:
                     result[key] = value
         if last:
             break
@@ -442,13 +447,14 @@ def _mp4_payload(data, begin, finish):
 
 
 def mp4_metadata(head, tail):
-    """covr / ©lyr / ©nam / ©ART atoms. moov is usually in the tail."""
+    """covr / ©lyr / ©nam / ©ART / ©alb atoms. moov is usually in the tail."""
     result = dict(EMPTY_METADATA)
+    result["album"] = None
     regions = [(head, 0, len(head))]
     at = tail.find(b"moov")
     if at >= 4:
         regions.append((tail, at - 4, len(tail)))
-    wanted = (b"covr", b"\xa9lyr", b"\xa9nam", b"\xa9ART", b"aART")
+    wanted = (b"covr", b"\xa9lyr", b"\xa9nam", b"\xa9ART", b"aART", b"\xa9alb")
     for data, start, end in regions:
         for kind, begin, finish in _mp4_find(data, start, end, wanted):
             payload = _mp4_payload(data, begin, finish)
@@ -465,6 +471,8 @@ def mp4_metadata(head, tail):
                 result["title"] = _text(payload)
             elif kind == b"\xa9ART" and result["artist"] is None:
                 result["artist"] = _text(payload)
+            elif kind == b"\xa9alb" and result["album"] is None:
+                result["album"] = _text(payload)
             elif kind == b"aART" and result["artist"] is None:
                 # Album artist is only a fallback; a later ©ART still wins,
                 # so remember it separately instead of blocking that frame.
@@ -475,13 +483,24 @@ def mp4_metadata(head, tail):
     return result
 
 
-def embedded_metadata(path):
+def embedded_metadata(path, include_album=False):
     """Cover, lyrics and names stored inside one local audio file.
 
     Returns ``{"art": (bytes, suffix) | None, "lyrics": str | None,
-    "title": str | None, "artist": str | None}``. Never raises: a broken tag
-    must not stop a song from playing.
+    "title": str | None, "artist": str | None}`` (plus ``"album"`` when
+    ``include_album=True``). Never raises: a broken tag must not stop a song.
     """
+    empty = dict(EMPTY_METADATA)
+    if include_album:
+        empty["album"] = None
+
+    def _finish(data):
+        if not include_album:
+            data.pop("album", None)
+        else:
+            data.setdefault("album", None)
+        return data
+
     try:
         total = os.path.getsize(path)
         with open(path, "rb") as handle:
@@ -491,19 +510,19 @@ def embedded_metadata(path):
                 handle.seek(-EMBEDDED_SCAN_BYTES, os.SEEK_END)
                 tail = handle.read(EMBEDDED_SCAN_BYTES)
     except (OSError, ValueError):
-        return dict(EMPTY_METADATA)
+        return empty
     suffix = os.path.splitext(str(path))[1].lower()
     # ID3v1 lives in the last 128 bytes, which are in head for small files
     # and in tail once the file is bigger than the scan window.
     end = tail or head
     try:
         if head.startswith(b"fLaC"):
-            return flac_metadata(head)
+            return _finish(flac_metadata(head))
         if head[:4] == b"OggS":
-            return ogg_metadata(head)
+            return _finish(ogg_metadata(head))
         if head[4:8] == b"ftyp" or suffix in _MP4_SUFFIXES:
-            return mp4_metadata(head, tail)
-        result = dict(EMPTY_METADATA)
+            return _finish(mp4_metadata(head, tail))
+        result = dict(empty)
         if head[:3] == b"ID3":
             # Magic only: scanning a raw PCM or FLAC stream for a JPEG
             # header would otherwise invent a cover out of audio samples.
@@ -511,11 +530,13 @@ def embedded_metadata(path):
             result["lyrics"] = extract_uslt(head)
             names = id3_names(head)
         else:
-            names = {"title": None, "artist": None}
+            names = {"title": None, "artist": None, "album": None}
         v1 = id3v1_names(end)
         result["title"] = names["title"] or v1["title"]
         result["artist"] = names["artist"] or v1["artist"]
-        return result
+        if include_album:
+            result["album"] = names["album"] or v1["album"]
+        return _finish(result)
     except Exception:
         pass
-    return dict(EMPTY_METADATA)
+    return empty

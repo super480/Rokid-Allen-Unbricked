@@ -39,6 +39,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.engine.clock.set_crystal_scene('crystal_clock')['active_scene'], 'crystal_clock')
         self.assertEqual(self.engine.clock.set_crystal_scene('blender_first_snow')['active_scene'], 'blender_first_snow')
         self.assertEqual(self.engine.clock.set_crystal_scene('star_island')['active_scene'], 'star_island')
+        self.assertEqual(self.engine.clock.set_crystal_scene('king_planet')['active_scene'], 'king_planet')
         self.store.set_installed('crystal_ball', False)
         saved = json.loads(self.path.read_text())
         self.assertEqual(saved['clock']['face'], 'forest')

@@ -187,6 +187,15 @@ def make_handler(engine, token, roon_power=None):
     # at a time and has no playlist of its own.
     played_history = collections.deque(maxlen=32)
     history_lock = threading.Lock()
+    current_playing_item = None
+
+    def current_playback_track():
+        """Return (raw_item, title) when the speaker is playing or paused."""
+        if engine.audio_state not in ("playing", "paused"):
+            return None, ""
+        with history_lock:
+            item = dict(current_playing_item) if current_playing_item else None
+        return item, str(getattr(engine, "audio_title", "") or "")
 
     def queue_track(item, note="", record=True):
         """Resolve, cache and queue one track on the speaker.
@@ -234,10 +243,12 @@ def make_handler(engine, token, roon_power=None):
         except (ValueError, OSError, MusicError):
             cover = ""
         lyrics = music_provider.lyrics(item, local_path, tags)
+        nonlocal current_playing_item
         engine.play_audio(clip["url"], title, artist=meta["artist"],
                           cover=cover, lyrics=lyrics, note=note)
-        if record:
-            with history_lock:
+        with history_lock:
+            current_playing_item = dict(item)
+            if record:
                 played_history.append(dict(item))
         result = {"ok": True, "title": title, "bytes": clip["bytes"],
                   "state": "playing", "has_cover": bool(cover),
@@ -352,6 +363,228 @@ def make_handler(engine, token, roon_power=None):
         return {"ok": False, "error": "没有找到这首歌"}
 
     engine.music_request_hook = music_request_hook
+
+    def _browser_failure_hint(reason):
+        text = str(reason or "")
+        if any(k in text for k in ("不存在", "移除", "不在音乐文件夹", "找不到")):
+            return "这首歌文件已移除，换一首试试。"
+        if "空" in text:
+            return "本地曲库是空的。"
+        return "这首歌暂时放不了，换一首试试。"
+
+    def confirm_browser_track(session_id="", track_key="", confirm_id="",
+                              generation=None, source="voice",
+                              request_id="", emit_close=True,
+                              speak_on_error=True):
+        """Idempotently confirm and queue the focused track of a browser session.
+
+        On success: queues playback via queue_track(), closes the session,
+        clears host gesture session state, and optionally emits a close command
+        with restore_scene=False so the device always releases the camera upon
+        entering playback.
+        On failure (e.g., deleted file / playback error): preserves the browser
+        session and current position, and returns a clear user hint.
+        """
+        nonlocal preview_frame
+        slot = music_provider.browser.begin_confirm(
+            session_id=session_id,
+            track_key=track_key,
+            confirm_id=confirm_id,
+            generation=generation,
+        )
+        status = slot["status"]
+        if status == "duplicate":
+            return slot["result"]
+        if status == "stale":
+            return {
+                "ok": False,
+                "stale": True,
+                "queued": False,
+                "close_browser": False,
+                "keep_position": False,
+                "error": slot["error"],
+            }
+        if status in ("empty", "missing"):
+            hint = _browser_failure_hint(slot["error"])
+            if speak_on_error:
+                engine.emit("speak", agent="none", text=hint,
+                            request_id=request_id)
+            return {
+                "ok": False,
+                "queued": False,
+                "close_browser": False,
+                "keep_position": True,
+                "session_id": slot.get("session_id", ""),
+                "generation": slot.get("generation", 0),
+                "current_index": slot.get("current_index", -1),
+                "error": slot["error"],
+                "hint": hint,
+            }
+
+        sid = slot["session_id"]
+        gen = slot["generation"]
+        cid = slot["confirm_id"]
+        tkey = slot["track_key"]
+        item = slot["item"]
+        try:
+            queued = queue_track(item)
+        except (MusicError, ValueError, OSError) as error:
+            reason = str(error) or "播放失败"
+            hint = _browser_failure_hint(reason)
+            result = {
+                "ok": False,
+                "queued": False,
+                "close_browser": False,
+                "keep_position": True,
+                "session_id": sid,
+                "generation": gen,
+                "confirm_id": cid,
+                "track_key": tkey,
+                "current_index": slot["current_index"],
+                "source": source,
+                "error": reason,
+                "hint": hint,
+            }
+            music_provider.browser.finish_confirm(sid, cid, tkey, False, result)
+            engine.log_transcript("system", "music",
+                                  "选歌播放失败：" + reason, request_id)
+            if speak_on_error:
+                engine.emit("speak", agent="none", text=hint,
+                            request_id=request_id)
+            return result
+
+        result = {
+            "ok": True,
+            "queued": True,
+            "duplicate": False,
+            "close_browser": True,
+            "session_id": sid,
+            "generation": gen,
+            "confirm_id": cid,
+            "track_key": tkey,
+            "source": source,
+            "title": queued.get("title") or slot["view"].get("name") or "",
+            "state": queued.get("state") or "playing",
+        }
+        music_provider.browser.finish_confirm(sid, cid, tkey, True, result)
+        engine.sync_music_browser_state(False)
+        engine.sync_gesture_active(False)
+        with preview_lock:
+            preview_frame = None
+        engine.log_transcript(
+            "system", "music",
+            "已选定播放：" + str(result["title"]), request_id)
+        if emit_close:
+            engine.emit("music_browser", action="close",
+                        session_id=sid, generation=gen,
+                        reason="confirmed", restore_scene=False)
+        return result
+
+    def music_browser_hook(action, payload):
+        payload = payload or {}
+        request_id = str(payload.get("request_id") or "")
+        if action == "status":
+            active = music_provider.browser.active_session()
+            return {
+                "ok": True,
+                "active": active is not None,
+                "session_id": active.session_id if active else "",
+                "generation": active.generation if active else 0,
+                "current_index": active.current_index if active else -1,
+            }
+        if action == "state":
+            active = bool(payload.get("active"))
+            sid = str(payload.get("session_id") or "")
+            gen = payload.get("generation")
+            if active and sid:
+                return music_provider.browser.sync_position(
+                    sid,
+                    index=payload.get("current_index"),
+                    track_key=str(payload.get("track_key") or ""),
+                    generation=gen if gen else None,
+                )
+            if not active and sid and music_provider.browser.is_active(sid):
+                music_provider.browser.close(sid)
+            return {"ok": True}
+        if action == "open":
+            cur_item, cur_title = current_playback_track()
+            opened = music_provider.browser.open(
+                current_item=cur_item,
+                current_title=cur_title,
+                include_builtin=True,
+                reuse_active=True,
+            )
+            if not opened.get("reused") or not engine.gesture_active():
+                engine.emit("music_browser", action="open",
+                            session_id=opened["session_id"],
+                            generation=opened["generation"],
+                            total=opened["total"],
+                            current_index=opened["current_index"],
+                            items=opened["items"],
+                            start_gesture=True)
+                engine.log_transcript(
+                    "system", "music",
+                    "打开手势选歌" if not opened.get("reused")
+                    else "手势选歌已打开（重新开启摄像头）",
+                    request_id)
+            else:
+                engine.log_transcript("system", "music",
+                                      "手势选歌已打开（复用会话）", request_id)
+            return opened
+        if action == "confirm":
+            active = music_provider.browser.active_session()
+            if active is None:
+                return {"ok": False, "reason": "当前未打开手势选歌"}
+            cid = "voice_" + (request_id or ("%d_%d" % (active.generation, int(time.time() * 1000))))
+            if engine.device_music_browser_active(active.session_id):
+                # Device overlay is foreground source of truth (may still be animating):
+                # ask it to settle and submit its focused track_key to /api/music/browser/confirm.
+                engine.emit("music_browser", action="confirm",
+                            session_id=active.session_id,
+                            generation=active.generation,
+                            confirm_id=cid,
+                            source="voice")
+                engine.log_transcript("system", "music",
+                                      "语音确认选歌（等待落稳）", request_id)
+                return {
+                    "ok": True,
+                    "pending_device": True,
+                    "session_id": active.session_id,
+                    "generation": active.generation,
+                    "confirm_id": cid,
+                }
+            # No live device browser foreground (e.g., console or unit-test direct voice):
+            # confirm directly using the session's current index.
+            return confirm_browser_track(
+                session_id=active.session_id,
+                confirm_id=cid,
+                generation=active.generation,
+                source="voice",
+                request_id=request_id,
+                emit_close=True,
+                speak_on_error=True,
+            )
+        if action in ("close", "gesture_stop"):
+            active = music_provider.browser.active_session()
+            sid = active.session_id if active else ""
+            gen = active.generation if active else 0
+            closed = music_provider.browser.close(sid) if sid else False
+            engine.sync_music_browser_state(False)
+            restore_scene = (action != "gesture_stop")
+            if closed or sid or action == "gesture_stop":
+                engine.emit("music_browser", action="close",
+                            session_id=sid, generation=gen,
+                            reason=("gesture_stop" if action == "gesture_stop"
+                                    else "voice_exit"),
+                            restore_scene=restore_scene)
+            if closed:
+                engine.log_transcript("system", "music",
+                                      "退出手势选歌", request_id)
+            return {"ok": True, "closed": closed, "session_id": sid,
+                    "restore_scene": restore_scene}
+        return {"ok": False, "error": "unknown browser action"}
+
+    engine.music_browser_hook = music_browser_hook
 
     # Roon lives in the Node sidecar (app/roon-bridge). Poll it and push a
     # compact "roon_now" command on changes: the speaker only draws a screen,
@@ -656,6 +889,70 @@ def make_handler(engine, token, roon_power=None):
                     return
                 self._send(200, page)
                 return
+            if url.path == "/api/music/browser/window":
+                sid = query.get("session_id", [""])[0]
+                session = music_provider.browser.get(sid)
+                if session is None:
+                    self._send(404, {"ok": False, "error": "浏览会话不存在"})
+                    return
+                raw_center = query.get("center", [""])[0]
+                raw_radius = query.get("radius", [""])[0]
+                try:
+                    center = int(raw_center) if raw_center != "" else None
+                    radius = (int(raw_radius) if raw_radius != ""
+                              else music_module.BROWSER_DEFAULT_RADIUS)
+                except ValueError:
+                    self._send(400, {"ok": False, "error": "bad window params"})
+                    return
+                self._send(200, session.window(center=center, radius=radius),
+                           no_store=True)
+                return
+            if url.path == "/api/music/browser/page":
+                sid = query.get("session_id", [""])[0]
+                session = music_provider.browser.get(sid)
+                if session is None:
+                    self._send(404, {"ok": False, "error": "浏览会话不存在"})
+                    return
+                try:
+                    offset = int(query.get("offset", ["0"])[0])
+                    limit = int(query.get("limit", ["20"])[0])
+                except ValueError:
+                    self._send(400, {"ok": False, "error": "bad paging"})
+                    return
+                self._send(200, session.page(offset=offset, limit=limit),
+                           no_store=True)
+                return
+            if url.path.startswith("/api/music/browser/cover/"):
+                tail = url.path[len("/api/music/browser/cover/"):]
+                parts = [p for p in tail.split("/") if p]
+                if (len(parts) != 2
+                        or not re.match(r"^[A-Za-z0-9_-]{3,48}$", parts[0])
+                        or not re.match(r"^[A-Za-z0-9_-]{3,48}$", parts[1])):
+                    self._send(404, {"ok": False, "error": "not found"})
+                    return
+                raw_size = query.get("size", [""])[0]
+                try:
+                    size = (int(raw_size) if raw_size != ""
+                            else music_module.COVER_THUMB_SIZE)
+                except ValueError:
+                    self._send(400, {"ok": False, "error": "bad size"})
+                    return
+                thumb = music_provider.browser.cover_thumbnail(
+                    parts[0], parts[1], size=size)
+                if thumb is None:
+                    self._send(404, {"ok": False, "error": "no cover"})
+                    return
+                data, content_type = thumb
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=300")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (OSError, BrokenPipeError):
+                    pass
+                return
             if url.path in ("/api/music/folder", "/api/music/folders"):
                 self._send(200, {
                     "folder": music_provider.folders()[0],
@@ -722,6 +1019,15 @@ def make_handler(engine, token, roon_power=None):
                     if observed == "0":
                         with preview_lock:
                             preview_frame = None
+                observed_browser = query.get("browser_active", [""])[0]
+                if observed_browser in ("0", "1"):
+                    b_sid = query.get("browser_session", [""])[0]
+                    try:
+                        b_gen = int(query.get("browser_generation", ["0"])[0] or 0)
+                    except ValueError:
+                        b_gen = 0
+                    engine.sync_music_browser_state(
+                        observed_browser == "1", b_sid, b_gen)
                 after = query.get("after", ["-1"])[0]
                 try:
                     after_value = int(after)
@@ -1396,12 +1702,161 @@ def make_handler(engine, token, roon_power=None):
                             payload.update(enabled=False, error=str(error))
                     self._send(200, payload)
                     return
+                if url.path == "/api/music/browser/open":
+                    cur_item, cur_title = current_playback_track()
+                    include_builtin = body.get("include_builtin", True)
+                    if isinstance(include_builtin, str):
+                        include_builtin = include_builtin.strip().lower() not in (
+                            "0", "false", "no", "off")
+                    else:
+                        include_builtin = bool(include_builtin)
+                    reuse_active = bool(body.get("reuse_active", False))
+                    raw_radius = body.get("radius",
+                                          music_module.BROWSER_DEFAULT_RADIUS)
+                    try:
+                        radius = int(raw_radius)
+                    except (TypeError, ValueError):
+                        self._send(400, {"ok": False, "error": "bad radius"})
+                        return
+                    payload = music_provider.browser.open(
+                        current_item=cur_item,
+                        current_title=cur_title,
+                        include_builtin=include_builtin,
+                        q=str(body.get("q") or ""),
+                        radius=radius,
+                        reuse_active=reuse_active,
+                    )
+                    if body.get("show_device") and not payload.get("reused"):
+                        engine.emit("music_browser", action="open",
+                                    session_id=payload["session_id"],
+                                    generation=payload["generation"],
+                                    total=payload["total"],
+                                    current_index=payload["current_index"],
+                                    items=payload["items"],
+                                    start_gesture=bool(body.get("start_gesture", True)))
+                    self._send(200, payload, no_store=True)
+                    return
+                if url.path == "/api/music/browser/move":
+                    sid = str(body.get("session_id") or "")
+                    session = music_provider.browser.get(sid)
+                    if session is None:
+                        self._send(404, {"ok": False, "error": "浏览会话不存在"})
+                        return
+                    raw_delta = body.get("delta")
+                    raw_index = body.get("index")
+                    raw_radius = body.get("radius",
+                                          music_module.BROWSER_DEFAULT_RADIUS)
+                    try:
+                        delta = int(raw_delta) if raw_delta is not None else None
+                        index = int(raw_index) if raw_index is not None else None
+                        radius = int(raw_radius)
+                    except (TypeError, ValueError):
+                        self._send(400, {"ok": False, "error": "bad move params"})
+                        return
+                    payload = session.move(delta=delta, index=index,
+                                           radius=radius)
+                    if body.get("show_device"):
+                        if delta is not None and index is None:
+                            engine.emit("music_browser", action="step",
+                                        session_id=payload["session_id"],
+                                        generation=payload["generation"],
+                                        delta=delta,
+                                        current_index=payload["current_index"],
+                                        items=payload["items"])
+                        else:
+                            engine.emit("music_browser", action="seek",
+                                        session_id=payload["session_id"],
+                                        generation=payload["generation"],
+                                        index=payload["current_index"],
+                                        items=payload["items"])
+                    self._send(200, payload, no_store=True)
+                    return
+                if url.path == "/api/music/browser/state":
+                    sid = str(body.get("session_id") or "")
+                    active = bool(body.get("active", True))
+                    raw_gen = body.get("generation")
+                    try:
+                        gen = int(raw_gen) if raw_gen is not None else None
+                    except (TypeError, ValueError):
+                        self._send(400, {"ok": False, "error": "bad generation"})
+                        return
+                    raw_idx = body.get("current_index")
+                    try:
+                        idx = int(raw_idx) if raw_idx is not None else None
+                    except (TypeError, ValueError):
+                        self._send(400, {"ok": False, "error": "bad current_index"})
+                        return
+                    if active:
+                        res = music_provider.browser.sync_position(
+                            sid, index=idx,
+                            track_key=str(body.get("track_key") or ""),
+                            generation=gen)
+                        if res.get("ok"):
+                            engine.sync_music_browser_state(
+                                True, sid, res.get("generation") or 0)
+                        self._send(200, res, no_store=True)
+                    else:
+                        if sid and music_provider.browser.is_active(sid):
+                            music_provider.browser.close(sid)
+                        engine.sync_music_browser_state(False)
+                        self._send(200, {"ok": True, "active": False}, no_store=True)
+                    return
+                if url.path == "/api/music/browser/confirm":
+                    sid = str(body.get("session_id")
+                              or body.get("browser_session_id") or "").strip()
+                    tkey = str(body.get("track_key") or "").strip()
+                    cid = str(body.get("confirm_id") or "").strip()
+                    source = str(body.get("source") or "voice").strip()
+                    raw_gen = body.get("generation")
+                    try:
+                        gen = int(raw_gen) if raw_gen is not None else None
+                    except (TypeError, ValueError):
+                        self._send(400, {"ok": False, "error": "bad generation"})
+                        return
+                    emit_close = bool(body.get("emit_close", False))
+                    speak_on_error = bool(body.get("speak_on_error", True))
+                    res = confirm_browser_track(
+                        session_id=sid,
+                        track_key=tkey,
+                        confirm_id=cid,
+                        generation=gen,
+                        source=source,
+                        emit_close=emit_close,
+                        speak_on_error=speak_on_error,
+                    )
+                    self._send(200, res, no_store=True)
+                    return
+                if url.path == "/api/music/browser/close":
+                    sid = str(body.get("session_id") or "")
+                    session = music_provider.browser.get(sid)
+                    gen = session.generation if session else 0
+                    closed = music_provider.browser.close(sid)
+                    engine.sync_music_browser_state(False)
+                    if body.get("hide_device"):
+                        engine.emit("music_browser", action="close",
+                                    session_id=sid,
+                                    generation=gen,
+                                    restore_scene=bool(body.get("restore_scene", True)))
+                    self._send(200, {"ok": True, "closed": closed})
+                    return
                 if url.path == "/api/music/play":
-                    item = dict(body.get("item") or {})
-                    for key in ("kind", "file", "url", "name", "artist",
-                                "cover", "duration", "root"):
-                        if body.get(key) is not None:
-                            item[key] = body[key]
+                    track_key = str(body.get("track_key") or "").strip()
+                    browser_sid = str(body.get("browser_session_id")
+                                      or body.get("session_id") or "").strip()
+                    if track_key or browser_sid:
+                        resolved = music_provider.browser.resolve_item(
+                            browser_sid, track_key)
+                        if resolved is None:
+                            self._send(200, {"ok": False,
+                                             "error": "曲目已过期或不存在"})
+                            return
+                        item = resolved
+                    else:
+                        item = dict(body.get("item") or {})
+                        for key in ("kind", "file", "url", "name", "artist",
+                                    "album", "cover", "duration", "root"):
+                            if body.get(key) is not None:
+                                item[key] = body[key]
                     try:
                         result = queue_track(item,
                                              str(body.get("note") or ""))
